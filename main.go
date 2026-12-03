@@ -2673,6 +2673,12 @@ func buildIncludeGroups(raw string, labelMap, labelKeyMap, ipListMap, lgMap, ugM
 	if len(ipGroup) > 0 {
 		groups = append(groups, ipGroup)
 	}
+	if len(groups) == 0 && len(warnings) == 0 {
+		// Explorer represents "any endpoint" as one unrestricted group.
+		// An empty outer list has no groups at all. Only wildcard a field
+		// the user actually left blank, not unrecognized selectors.
+		return [][]illumio.LabelRef{{}}, nil
+	}
 
 	return groups, warnings
 }
@@ -3244,42 +3250,29 @@ func runExtraction(ctx context.Context, cfg Config) {
 		vsvrMap[i.Name] = i.Href
 	}
 
-	serviceFilter, serviceWarnings, serviceExclusionWarnings := buildServiceFilter(cfg.Services, cfg.ExcludeServices, serviceMap)
-	req := illumio.AsyncQueryRequest{
-		Sources: illumio.IncludeExclude{
-			Include: [][]illumio.LabelRef{},
-			Exclude: []illumio.LabelRef{},
-		},
-		Destinations: illumio.IncludeExclude{
-			Include: [][]illumio.LabelRef{},
-			Exclude: []illumio.LabelRef{},
-		},
-		Services:        serviceFilter,
-		PolicyDecisions: policyDecisionsForScope(cfg.TrafficScope),
+	req := illumio.AsyncQueryRequest{PolicyDecisions: policyDecisionsForScope(cfg.TrafficScope)}
+	var src, dst, srcEx, dstEx, svc, svcEx []string
+	req.Sources.Include, src = buildIncludeGroups(cfg.SrcLabels, labelMap, labelKeyMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
+	req.Destinations.Include, dst = buildIncludeGroups(cfg.DstLabels, labelMap, labelKeyMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
+	req.Sources.Exclude, srcEx = buildExcludeRefs(cfg.ExcludeSrc, labelMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
+	req.Destinations.Exclude, dstEx = buildExcludeRefs(cfg.ExcludeDst, labelMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
+	req.Services, svc, svcEx = buildServiceFilter(cfg.Services, cfg.ExcludeServices, serviceMap)
+	var invalid []string
+	for _, field := range []struct {
+		name   string
+		tokens []string
+	}{
+		{"Sources", src}, {"Destinations", dst}, {"Exclusions (Sources)", srcEx},
+		{"Exclusions (Destinations)", dstEx}, {"Services", svc}, {"Exclusions (Services)", svcEx},
+	} {
+		if len(field.tokens) > 0 {
+			invalid = append(invalid, field.name+": "+strings.Join(field.tokens, ", "))
+		}
 	}
-	for _, entry := range serviceWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown service filter '%s'", entry))
-	}
-	for _, entry := range serviceExclusionWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown service exclusion '%s'", entry))
-	}
-
-	var selectorWarnings []string
-	req.Sources.Include, selectorWarnings = buildIncludeGroups(cfg.SrcLabels, labelMap, labelKeyMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
-	for _, warning := range selectorWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown source selector '%s'", warning))
-	}
-	req.Destinations.Include, selectorWarnings = buildIncludeGroups(cfg.DstLabels, labelMap, labelKeyMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
-	for _, warning := range selectorWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown destination selector '%s'", warning))
-	}
-	req.Sources.Exclude, selectorWarnings = buildExcludeRefs(cfg.ExcludeSrc, labelMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
-	for _, warning := range selectorWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown source exclusion '%s'", warning))
-	}
-	req.Destinations.Exclude, selectorWarnings = buildExcludeRefs(cfg.ExcludeDst, labelMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
-	for _, warning := range selectorWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown destination exclusion '%s'", warning))
+	if len(invalid) > 0 {
+		addLog("Error: unrecognized query filters (" + strings.Join(invalid, "; ") + "). Reload policy objects or correct the filters. No traffic query was submitted.")
+		markRunFinished("", false)
+		return
 	}
 
 	type FlowKey struct {

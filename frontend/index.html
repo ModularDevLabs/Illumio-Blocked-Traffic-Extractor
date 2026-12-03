@@ -328,6 +328,7 @@
                     <option value="all">All traffic (all policy decisions)</option>
                 </select>
                 <p class="mt-2 text-xs text-gray-400">All traffic includes allowed, potentially blocked, blocked, and unknown decisions. Traffic downloads are streamed without a fixed response-size cutoff. Queries truncated by the PCE's result-row limit are automatically split into smaller time windows.</p>
+                <p class="mt-2 text-xs text-gray-400">Sources and destinations are optional. Leave either blank to match any endpoint on that side, or both blank to search by traffic scope alone. Exclusions still apply. Unrecognized filters must be corrected before the query can run.</p>
             </div>
             <div class="col-span-2 relative">
                 <label class="block text-sm font-semibold mb-2 text-blue-300 uppercase tracking-tighter">Sources (Labels or IP)</label>

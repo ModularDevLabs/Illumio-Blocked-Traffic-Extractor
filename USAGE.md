@@ -50,7 +50,7 @@ Discovery notes:
     -   These choices control dashboard matrices, heatmap modes, generated executive findings, and scorecards. They are also saved with PCE profiles.
 3.  **Define Filters:**
     -   **Traffic Scope:** Choose **Blocked traffic only** (the default) or **All traffic (all policy decisions)**. All-traffic exports include policy-decision columns so allowed, potentially blocked, blocked, and unknown traffic can be distinguished.
-    -   **Sources/Destinations:** Enter label names (e.g., `App: DB`) or IP addresses. Separate multiple items with commas.
+    -   **Sources/Destinations (optional):** Enter discovered label values or IP addresses, separated by commas. A blank side matches any endpoint on that side. Leave both blank to search by traffic scope alone or with just exclusions.
     -   **Services:** Enter specific service names from the PCE (e.g., `SSH, MySQL`) or explicit protocol/port filters (e.g., `TCP:445, UDP:5355`). Leave empty to pull all services.
     -   **Exclusions (Services):** Exclude PCE service names or explicit protocol/port filters (e.g., `TCP:9300, UDP:5355`). These apply alongside source and destination exclusions and are also available in report templates.
     -   **Add Risky Services:** Click this button to append the Illumio ransomware risky-services set to the Services field. Entries marked `TCP/UDP` are added as separate filters.
@@ -58,7 +58,7 @@ Discovery notes:
     - **Days To Fetch:** Choose how many days of traffic to query. The default is 90.
     - **Chunk Interval:** Choose how the requested time window is split before querying the PCE. The default is `1 day`, with smaller options down to `5 minutes`.
     - **Start Date / End Date:** Optionally set an explicit query window using `YYYY-MM-DD`. If both dates are provided, the app fetches that exact inclusive date range and ignores `Days To Fetch`.
-    - **Unknown selectors:** If a source, destination, or exclusion value does not match a discovered object and is not a valid IP or CIDR, it will be skipped and logged as a warning instead of being sent to the PCE as an invalid IP.
+    - **Unknown filters:** If an include or exclusion cannot be resolved, the extraction log lists the field and value. No traffic query is submitted with missing filters.
 4.  **Configure Export:**
     -   **Target Filename:** Choose a name for your CSV (e.g., `march_report.csv`).
     -   **Target Folder:** Enter the **absolute path** to the folder where the file should be saved (e.g., `C:\Users\Admin\Desktop` or `/home/user/Downloads`).
