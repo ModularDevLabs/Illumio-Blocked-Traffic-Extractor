@@ -32,7 +32,7 @@ import (
 	"github.com/pkg/browser"
 )
 
-//go:embed frontend/*.html frontend/tailwind.css frontend/app-shell.css frontend/theme-init.js frontend/collapsible.js frontend/app-version.js frontend/csv-import.js frontend/analysis-state.js
+//go:embed frontend/*.html frontend/*.js frontend/tailwind.css frontend/app-shell.css
 var staticFiles embed.FS
 
 // appVersion is replaced by scripts/build_release.sh using -ldflags. Source
@@ -340,12 +340,10 @@ func markRunFinished(fileName string, cancelled bool) extractionResult {
 }
 
 func discoveryCacheKey(cfg Config) string {
-	return strings.Join([]string{
-		strings.TrimSpace(cfg.PCEURL),
-		strings.TrimSpace(cfg.OrgID),
-		strings.TrimSpace(cfg.APIKey),
-		strings.TrimSpace(cfg.APISecret),
-	}, "|")
+	// Include credential identity without keeping a second plaintext copy.
+	// A JSON array avoids collisions from delimiters in an API key or secret.
+	data, _ := json.Marshal([4]string{cfg.PCEURL, cfg.OrgID, cfg.APIKey, cfg.APISecret})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 func fetchDiscoveryData(ctx context.Context, client *illumio.Client, logPrefix string) (DiscoveryData, error) {
@@ -856,6 +854,9 @@ func main() {
 	mux.HandleFunc("/assets/analysis-state.js", func(w http.ResponseWriter, r *http.Request) {
 		serveEmbeddedAsset(w, r, "frontend/analysis-state.js", "text/javascript; charset=utf-8")
 	})
+	mux.HandleFunc("/assets/extractor-session.js", func(w http.ResponseWriter, r *http.Request) {
+		serveEmbeddedAsset(w, r, "frontend/extractor-session.js", "text/javascript; charset=utf-8")
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -900,6 +901,7 @@ func main() {
 	mux.HandleFunc("/api/version", handleVersion)
 	mux.HandleFunc("/api/traffic-db-metrics", handleTrafficDBMetrics)
 	mux.HandleFunc("/api/discovery", handleDiscovery)
+	mux.HandleFunc("/api/discovery/cached", handleCachedDiscovery)
 	mux.HandleFunc("/api/start", handleStart)
 	mux.HandleFunc("/api/cancel", handleCancel)
 	mux.HandleFunc("/api/status", handleStatus)
@@ -1009,6 +1011,45 @@ func handleDiscovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	state.Mu.Lock()
+	state.DiscoveryCache = &discoveryData
+	state.DiscoveryKey = discoveryCacheKey(cfg)
+	state.Mu.Unlock()
+	writeDiscoveryOptions(w, &discoveryData)
+}
+
+// handleCachedDiscovery returns only the autocomplete view of the current
+// in-memory cache. Navigating back to Extractor must never start a PCE job.
+func handleCachedDiscovery(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) || !requireSameOrigin(w, r) {
+		return
+	}
+	var req struct {
+		ProfileName string `json:"profile_name"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg, err := resolveConfigCredentials(Config{ProfileName: req.ProfileName})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	key := discoveryCacheKey(cfg)
+	state.Mu.Lock()
+	data := state.DiscoveryCache // Immutable after publication.
+	match := data != nil && state.DiscoveryKey == key
+	state.Mu.Unlock()
+	if !match {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeDiscoveryOptions(w, data)
+}
+
+func writeDiscoveryOptions(w http.ResponseWriter, discoveryData *DiscoveryData) {
 	labelNames := make([]string, 0, len(discoveryData.Labels))
 	for _, item := range discoveryData.Labels {
 		labelNames = append(labelNames, item.Value)
@@ -1039,11 +1080,8 @@ func handleDiscovery(w http.ResponseWriter, r *http.Request) {
 		vsvrNames = append(vsvrNames, item.Name)
 	}
 
-	state.Mu.Lock()
-	state.DiscoveryCache = &discoveryData
-	state.DiscoveryKey = discoveryCacheKey(cfg)
-	state.Mu.Unlock()
-
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":         true,
 		"labels":          labelNames,
@@ -3236,12 +3274,13 @@ func runExtraction(ctx context.Context, cfg Config) extractionResult {
 	var discoveryData DiscoveryData
 	cacheKey := discoveryCacheKey(cfg)
 	state.Mu.Lock()
-	if state.DiscoveryCache != nil && state.DiscoveryKey == cacheKey {
+	cached := state.DiscoveryCache != nil && state.DiscoveryKey == cacheKey
+	if cached {
 		discoveryData = *state.DiscoveryCache
 	}
 	state.Mu.Unlock()
 
-	if len(discoveryData.Labels) == 0 {
+	if !cached {
 		addLog("Extraction: loading policy objects for request building...")
 		fetchedDiscovery, err := fetchDiscoveryData(ctx, client, "Extraction discovery:")
 		if err != nil {

@@ -29,6 +29,7 @@ Notes:
 The tool allows you to save credentials for multiple Illumio environments.
 -   **To Save a Profile:** Enter your PCE URL, Org ID, API Key, and Secret. Enter a name in the "New Profile Name" field and click **Save Current Config**.
 -   **To Load a Profile:** Select the desired PCE from the dropdown menu.
+-   **Moving between sections:** In the same browser tab, returning to Extractor restores your selected profile and unsaved query settings, including filters, date range, output settings and analysis dimensions. This does not modify the saved profile. App Dependencies lists the same saved profiles and initially selects the Extractor's profile if available. Unsaved API keys and secrets are never stored in the tab.
 -   **To Delete a Profile:** Select the profile from the dropdown and click **Delete**.
 -   **Credential Storage:** Saved profiles are atomically written under the current user's OS configuration directory with owner-only permissions. Existing executable-directory profile files are migrated automatically and removed after a successful migration. Credentials are omitted from the browser profile-list response, but remain present in the protected local file so profiles can be reused.
 
@@ -38,6 +39,7 @@ Discovery notes:
 -   On large environments, discovery may still take longer because the PCE prepares full collection results before the UI autocomplete cache is populated.
 -   Large-PCE discovery is allowed up to 15 minutes before timing out. If it does time out, no new discovery cache is saved.
 -   The extractor reuses the most recently loaded discovery cache for the same PCE credentials so a fetch does not need to reload the full object inventory again.
+-   Returning to Extractor also restores that inventory for the matching saved connection without another PCE query. Use **Load Policy Objects from PCE** to refresh it, or if the extractor has restarted or another connection's inventory has replaced it.
 -   Discovery progress is shown in the main-page log window so you can see each object type load as it completes.
 -   Discovery also loads the available label types. These populate the primary and secondary analysis selectors, including custom types such as `BU`.
 

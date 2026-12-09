@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +26,38 @@ func callSweepAPI(h http.Handler, method, path, body string) *httptest.ResponseR
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
+}
+
+// Request the embedded page as served, not just its JS in a test VM: the
+// browser refuses inline scripts which do not have a matching CSP nonce.
+func TestSweepPageLoadsControllerUnderServedCSP(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	(&appSweepManager{}).register(mux)
+	handler := securityHeaders(mux)
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s: HTTP %d", path, w.Code)
+		}
+		return w
+	}
+	page := get("/app-sweep")
+	csp := page.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+		t.Fatalf("unexpected script policy: %s", csp)
+	}
+	if regexp.MustCompile(`(?is)<script\b[^>]*>\s*[^<\s]`).MatchString(page.Body.String()) {
+		t.Fatal("sweep markup contains inline code; keep its scripts in same-origin assets")
+	}
+	if !strings.Contains(page.Body.String(), `<script src="/assets/app-sweep.js"></script>`) {
+		t.Fatal("sweep page does not load its same-origin controller")
+	}
+	js := get("/assets/app-sweep.js")
+	if !strings.HasPrefix(js.Header().Get("Content-Type"), "text/javascript") || !strings.Contains(js.Body.String(), "/api/profiles/get") {
+		t.Fatal("sweep controller missing or not served as JavaScript")
+	}
 }
 
 // Exercise discovery, both selector axes, early exports, the extraction slot,

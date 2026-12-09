@@ -4,9 +4,8 @@ const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 
-const html = readFileSync(path.join(__dirname, '../../frontend/app-sweep.html'), 'utf8');
-const code = id => html.match(new RegExp('<script id="' + id + '">([\\s\\S]+?)</script>'))[1];
-const helpers = vm.runInNewContext(code('sweep-helpers') + '; SweepView', { URL });
+const code = readFileSync(path.join(__dirname, '../../frontend/app-sweep.js'), 'utf8');
+const helpers = vm.runInNewContext(code + '; SweepView', { URL });
 const plain = x => JSON.parse(JSON.stringify(x));
 
 test('30 complete dates use UTC across leap days and year boundaries; future/incomplete days are rejected', () => {
@@ -33,6 +32,15 @@ test('artifact URLs must point to the local sweep download endpoint', () => {
   const origin = 'http://localhost:18443';
   assert.equal(helpers.artifactURL('/api/app-sweep/artifact?name=x&run_id=1',origin), '/api/app-sweep/artifact?name=x&run_id=1');
   for (const bad of ['http://example.com/api/app-sweep/artifact', '/api/start','javascript:alert(1)','//evil.example/','http://evil@localhost:18443/api/app-sweep/artifact']) assert.equal(helpers.artifactURL(bad, origin),null);
+});
+
+test('profile selection never silently picks a different PCE from multiple options', () => {
+  const names = ['A', 'B'];
+  assert.equal(helpers.preferredProfile(names,'A','B'), 'A');
+  assert.equal(helpers.preferredProfile(names,'','B'), 'B');
+  assert.equal(helpers.preferredProfile(names,'deleted','other'), '');
+  assert.equal(helpers.preferredProfile(['single'],'deleted','other'), 'single');
+  assert.equal(helpers.preferredProfile([],'',''), '');
 });
 
 test('controller uses saved profiles, conservative defaults, live status and per-run cancellation', async () => {
@@ -65,7 +73,7 @@ test('controller uses saved profiles, conservative defaults, live status and per
     const app='A <script>';
     const artifacts=[{app,name:'out.csv',direction:'source',coverage:'partial',url:'/api/app-sweep/artifact?name=out.csv&run_id=c1'}];
     let data;
-    if (route==='/api/profiles/get') data={fixture:{save_path:'/fixture/output'}};
+    if (route==='/api/profiles/get') data={other:{save_path:'/other/output'},fixture:{save_path:'/fixture/output'}};
     else if (route==='/api/app-sweep/status'){
       if (failPoll) throw new Error('temporarily unreachable');
       data={...status,artifacts:url.includes('after=1')?[]:status.artifacts};
@@ -76,9 +84,10 @@ test('controller uses saved profiles, conservative defaults, live status and per
     return {ok:true,status:200,json:async()=>data};
   };
   const ctx = vm.createContext({document,window,fetch,location:{origin:'http://localhost:18443'}, URL,URLSearchParams,AbortController,
-    Option:class{},Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},
+    Option:class{constructor(text,value){this.text=text;this.value=value;}},Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},
+    sessionStorage:{getItem:key=>key==='itt.extractor.profile.v1'?'fixture':null},
     setTimeout:(fn,ms)=>{timers.set(++timerID,{fn,ms});return timerID;},clearTimeout:id=>timers.delete(id)});
-  vm.runInContext(code('sweep-helpers') + code('sweep-controller'), ctx);
+  vm.runInContext(code, ctx);
   const settle = ()=>new Promise(resolve=>setImmediate(resolve));
   const nextPoll=async () => {
     const timeout=Array.from(timers.entries()).find(([,v])=>v.ms===0 || v.ms===2000 || v.ms===5000);
@@ -86,6 +95,7 @@ test('controller uses saved profiles, conservative defaults, live status and per
     timers.delete(timeout[0]); await timeout[1].fn(); await settle();
   };
   await settle();
+  assert.deepEqual(get('profile').children.map(x=>x.value),['','fixture','other']);
   assert.equal(get('startBtn').disabled,false);
   assert.equal(get('savePath').value,'/fixture/output');
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});

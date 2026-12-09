@@ -82,6 +82,9 @@ func sweepDates(raw string, now time.Time) (time.Time, time.Time, error) {
 }
 
 func (m *appSweepManager) register(mux *http.ServeMux) {
+	mux.HandleFunc("/assets/app-sweep.js", func(w http.ResponseWriter, r *http.Request) {
+		serveEmbeddedAsset(w, r, "frontend/app-sweep.js", "text/javascript; charset=utf-8")
+	})
 	mux.HandleFunc("/app-sweep", func(w http.ResponseWriter, r *http.Request) {
 		if requireMethod(w, r, http.MethodGet) {
 			serveEmbeddedHTML(w, "frontend/app-sweep.html")

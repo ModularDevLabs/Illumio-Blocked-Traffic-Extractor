@@ -212,6 +212,7 @@
         <!-- PCE Profiles -->
         <div class="mb-8 p-4 rounded-lg border themed-panel" data-auto-collapsible="pce-profiles" data-collapse-title="PCE Profiles">
             <h2 class="text-sm font-bold themed-muted uppercase tracking-wider mb-4">PCE Profiles</h2>
+            <p class="mb-3 text-xs themed-muted">This tab remembers your selected profile and query settings as you move between sections. Unsaved API keys and secrets are not remembered.</p>
             <div class="flex space-x-4 mb-4">
                 <select id="profileSelect" class="flex-1 bg-gray-800 border border-gray-600 rounded p-2 outline-none">
                     <option value="">-- Select a Saved PCE --</option>
@@ -474,6 +475,7 @@
     <script src="/assets/app-version.js"></script>
     <script src="/assets/collapsible.js"></script>
     <script src="/assets/csv-import.js"></script>
+    <script src="/assets/extractor-session.js"></script>
     <script>
         let profiles = {};
         let statusTimer = null;
@@ -529,22 +531,58 @@
         let pceVServices = [];
         let pceVServers = [];
 
-        function clearDiscoveryData() {
-            pceLabels = [];
-			pceLabelTypes = [];
-            pceServices = [];
-            pceIPLists = [];
-            pceLabelGroups = [];
-            pceUserGroups = [];
-            pceVServices = [];
-            pceVServers = [];
+        let discoveryGeneration = 0;
+        const autocompleteOptions = new WeakMap();
+
+        function applyDiscoveryData(data) {
+            pceLabels = data.labels || [];
+            pceLabelTypes = data.labelTypes || [];
+            pceServices = data.services || [];
+            pceIPLists = data.ipLists || [];
+            pceLabelGroups = data.labelGroups || [];
+            pceUserGroups = data.userGroups || [];
+            pceVServices = data.virtualServices || [];
+            pceVServers = data.virtualServers || [];
             setupAutocomplete();
-			populateAnalysisLabelTypes();
+            populateAnalysisLabelTypes();
+        }
+
+        function resetDiscoveryView() {
+            discoveryGeneration++;
+            stopDiscoveryLogPolling();
+            const btn = document.getElementById('discoverBtn');
+            btn.disabled = false;
+            btn.innerText = '1. Load Policy Objects from PCE';
+            document.querySelectorAll('.autocomplete-items').forEach(list => list.remove());
+            applyDiscoveryData({});
+            updateDiscoveryProgress({});
+        }
+
+        async function restoreDiscoveryForProfile() {
+            resetDiscoveryView();
+            const generation = discoveryGeneration;
+            const profile = document.getElementById('profileSelect').value;
+            if (!profile) return;
+            try {
+                const res = await fetch('/api/discovery/cached', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({profile_name: profile}), cache: 'no-store'
+                });
+                if (generation !== discoveryGeneration || res.status === 204) return;
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const data = await res.json();
+                if (generation !== discoveryGeneration) return;
+                applyDiscoveryData(data);
+                updateDiscoveryProgress({ discoveryDone: 7, discoveryTotal: 7 });
+                document.getElementById('discoveryStatusLabel').innerText = 'Previously loaded policy objects are ready';
+            } catch (err) {
+                if (generation === discoveryGeneration) log('Could not restore policy objects. Use Load Policy Objects from PCE to refresh: ' + err.message);
+            }
         }
 
         function applyTheme(theme) {
             document.body.dataset.theme = theme;
-            localStorage.setItem('ittTheme', theme);
+            try { localStorage.setItem('ittTheme', theme); } catch (_) {}
             document.getElementById('defaultThemeBtn').classList.toggle('active', theme === 'default');
             document.getElementById('illumioThemeBtn').classList.toggle('active', theme === 'illumio');
             document.getElementById('illumioLightThemeBtn').classList.toggle('active', theme === 'illumio-light');
@@ -554,7 +592,9 @@
         }
 
         function loadSavedTheme() {
-            applyTheme(localStorage.getItem('ittTheme') || 'default');
+            let theme = 'default';
+            try { theme = localStorage.getItem('ittTheme') || theme; } catch (_) {}
+            applyTheme(theme);
         }
 
         window.onload = () => {
@@ -574,18 +614,28 @@
             document.getElementById('cancelBtn').addEventListener('click', cancelFetch);
             document.getElementById('testBtn').addEventListener('click', testConnection);
             document.getElementById('uploadCSVBtn').addEventListener('click', uploadCSVAndOpenSummary);
-            fetchProfiles();
+            initializeExtractorSession();
+            window.addEventListener('pagehide', rememberExtractorDraft);
+            window.addEventListener('pageshow', event => {
+                if (event.persisted) initializeExtractorSession();
+            });
+            ['pce_url', 'org_id', 'api_key', 'api_secret'].forEach(id => {
+                document.getElementById(id).addEventListener('input', resetDiscoveryView);
+            });
             restoreLatestExtractionStatus();
             window.addEventListener('focus', refreshStatusOnReturn);
             document.addEventListener('visibilitychange', refreshStatusOnReturn);
         };
 
         async function fetchProfiles() {
-            const res = await fetch('/api/profiles/get');
-            profiles = await res.json();
+            const res = await fetch('/api/profiles/get', {cache: 'no-store'});
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const data = await res.json();
+            if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid profile list');
+            profiles = data;
             const select = document.getElementById('profileSelect');
             select.innerHTML = '<option value="">-- Select a Saved PCE --</option>';
-            Object.keys(profiles).forEach(name => {
+            Object.keys(profiles).sort((a, b) => a.localeCompare(b)).forEach(name => {
                 const opt = document.createElement('option');
                 opt.value = name; opt.innerText = name;
                 select.appendChild(opt);
@@ -593,6 +643,7 @@
         }
 
         async function loadDiscovery() {
+            const generation = ++discoveryGeneration;
             const btn = document.getElementById('discoverBtn');
             btn.innerText = "Loading Policy Objects...";
             btn.disabled = true;
@@ -603,28 +654,21 @@
             try {
                 const res = await fetch('/api/discovery', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(getConfig()) });
                 const data = await res.json();
-                await flushBackendLogs();
+                await flushBackendLogs(generation);
+                if (generation !== discoveryGeneration) return;
                 if (data.success) {
-                    pceLabels = data.labels || [];
-					pceLabelTypes = data.labelTypes || [];
-                    pceServices = data.services || [];
-                    pceIPLists = data.ipLists || [];
-                    pceLabelGroups = data.labelGroups || [];
-                    pceUserGroups = data.userGroups || [];
-                    pceVServices = data.virtualServices || [];
-                    pceVServers = data.virtualServers || [];
+                    applyDiscoveryData(data);
                     log(`Discovery complete! Loaded ${pceLabels.length} Labels, ${pceLabelGroups.length} Label Groups, ${pceIPLists.length} IP Lists, ${pceUserGroups.length} User Groups, ${pceVServices.length} Virtual Services, and ${pceVServers.length} Virtual Servers.`);
-                    setupAutocomplete();
-					populateAnalysisLabelTypes();
                     updateDiscoveryProgress({ discoveryDone: 7, discoveryTotal: 7, discoveryActive: false });
                 } else {
-                    clearDiscoveryData();
+                    applyDiscoveryData({});
                     updateDiscoveryProgress({ discoveryDone: 0, discoveryTotal: 7, discoveryActive: false, discoveryError: data.error });
                     log(`Discovery failed: ${data.error}`);
                 }
             } catch (e) {
-                await flushBackendLogs();
-                clearDiscoveryData();
+                await flushBackendLogs(generation);
+                if (generation !== discoveryGeneration) return;
+                applyDiscoveryData({});
                 updateDiscoveryProgress({ discoveryDone: 0, discoveryTotal: 7, discoveryActive: false, discoveryError: e.message });
                 log(`Error: ${e.message}`);
             }
@@ -633,10 +677,11 @@
             btn.disabled = false;
         }
 
-        async function flushBackendLogs() {
+        async function flushBackendLogs(generation = discoveryGeneration) {
             try {
                 const res = await fetch('/api/status');
                 const data = await res.json();
+                if (generation !== discoveryGeneration) return;
                 if (data.newLogs) appendLogLines(data.newLogs);
                 updateDiscoveryProgress(data);
             } catch (_) {
@@ -733,9 +778,13 @@
 			secondarySelect.value = currentSecondary;
 		}
 
-        function autocomplete(inp, arr) {
+        function autocomplete(inp, options) {
+            const bound = autocompleteOptions.has(inp);
+            autocompleteOptions.set(inp, options);
+            if (bound) return;
             let currentFocus;
             inp.addEventListener("input", function(e) {
+                const arr = autocompleteOptions.get(inp);
                 let a, b, i, val = this.value;
                 closeAllLists();
                 if (!val) return false;
@@ -791,18 +840,17 @@
             document.addEventListener("click", function (e) { closeAllLists(e.target); });
         }
 
-        function loadSelectedProfile() {
+        function applySelectedProfileFields() {
             const name = document.getElementById('profileSelect').value;
-            if (!name) return;
-            const p = profiles[name];
+            const p = name && Object.hasOwn(profiles, name) ? profiles[name] : {};
             resetTrafficDbMetrics();
             document.getElementById('profile_name').value = p.name || '';
             document.getElementById('pce_url').value = p.pce_url || '';
             document.getElementById('org_id').value = p.org_id || '';
             document.getElementById('api_key').value = '';
             document.getElementById('api_secret').value = '';
-            document.getElementById('api_key').placeholder = 'Stored securely in selected profile';
-            document.getElementById('api_secret').placeholder = 'Stored securely in selected profile';
+            document.getElementById('api_key').placeholder = name ? 'Stored securely in selected profile' : 'api_xxxxxxxx';
+            document.getElementById('api_secret').placeholder = name ? 'Stored securely in selected profile' : 'xxxxxxxxxxxxxxxx';
             document.getElementById('src_labels').value = p.src_labels || '';
             document.getElementById('dst_labels').value = p.dst_labels || '';
             document.getElementById('exclude_src').value = p.exclude_src || '';
@@ -821,7 +869,7 @@
         }
 
         async function saveProfile() {
-            const name = document.getElementById('profile_name').value;
+            const name = document.getElementById('profile_name').value.trim();
             if (!name) return alert("Please enter a profile name");
             const config = getConfig(true); config.name = name;
             delete config.profile_name;
@@ -833,6 +881,7 @@
             }
             await fetchProfiles();
             document.getElementById('profileSelect').value = name;
+            loadSelectedProfile();
             log(`Profile '${name}' saved.`);
         }
 
@@ -846,7 +895,9 @@
                 log(`Profile delete failed: ${data.error || res.statusText}`);
                 return;
             }
-            await fetchProfiles(); log(`Profile '${name}' deleted.`);
+            await fetchProfiles();
+            loadSelectedProfile();
+            log(`Profile '${name}' deleted.`);
         }
 
         function log(msg) {
