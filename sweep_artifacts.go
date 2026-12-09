@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"illumio-traffic-tool-v2/illumio"
@@ -37,6 +38,15 @@ type sweepDirectionRecord struct {
 	sweepFileSet
 }
 
+type sweepAppReportRecord struct {
+	Application       string `json:"application"`
+	LabelHref         string `json:"label_href"`
+	CSV               string `json:"csv"`
+	Coverage          string `json:"coverage"`
+	SourceStatus      string `json:"source_status"`
+	DestinationStatus string `json:"destination_status"`
+}
+
 type sweepArtifacts struct {
 	Dir        string
 	root       *os.Root
@@ -45,7 +55,12 @@ type sweepArtifacts struct {
 	keys       []string
 	start, end time.Time
 	detail     bool
+	// Each worker owns its direction's unpublished rows and files. Only the
+	// progress records and the replacement of the shared manifest serialize.
+	manifestMu sync.Mutex
 	records    []sweepDirectionRecord
+	appReports []sweepAppReportRecord // indexed by the discovered label, not its display name
+	pendingMu  sync.Mutex
 	pending    map[*sweepOutput]bool
 }
 
@@ -78,6 +93,7 @@ func newSweepArtifacts(parentDir string, apps []illumio.Label, start, end time.T
 		}
 	}
 	sort.Strings(a.keys)
+	a.appReports = make([]sweepAppReportRecord, len(apps))
 	for _, app := range apps {
 		a.byName[app.Value]++
 		for _, d := range []string{"source", "destination"} {
@@ -92,6 +108,8 @@ func newSweepArtifacts(parentDir string, apps []illumio.Label, start, end time.T
 }
 
 func (a *sweepArtifacts) Close() {
+	// The coordinator joins all workers before closing the run. discard
+	// unregisters each file from pending as it closes it.
 	for p := range a.pending {
 		p.discard()
 	}
@@ -111,17 +129,27 @@ func (a *sweepArtifacts) newOutput() (*sweepOutput, error) {
 		return nil, err
 	}
 	p := &sweepOutput{a: a, name: name, f: f}
+	a.pendingMu.Lock()
 	a.pending[p] = true
+	a.pendingMu.Unlock()
 	return p, nil
 }
+
+func (p *sweepOutput) unregister() bool {
+	p.a.pendingMu.Lock()
+	defer p.a.pendingMu.Unlock()
+	_, ok := p.a.pending[p]
+	delete(p.a.pending, p)
+	return ok
+}
+
 func (p *sweepOutput) discard() {
 	if p.f != nil {
 		_ = p.f.Close()
 		p.f = nil
 	}
-	if _, ok := p.a.pending[p]; ok {
+	if p.unregister() {
 		_ = p.a.root.Remove(p.name)
-		delete(p.a.pending, p)
 	}
 }
 
@@ -145,7 +173,7 @@ func (p *sweepOutput) publish(final string, replace bool) error {
 	if err := p.a.root.Rename(p.name, final); err != nil {
 		return err
 	}
-	delete(p.a.pending, p)
+	p.unregister()
 	return nil
 }
 func (a *sweepArtifacts) writeJSON(name string, v any, replace bool) error {
@@ -162,6 +190,12 @@ func (a *sweepArtifacts) writeJSON(name string, v any, replace bool) error {
 	return p.publish(name, replace)
 }
 func (a *sweepArtifacts) writeRunManifest(status, combined string, replace bool) error {
+	var reports []sweepAppReportRecord
+	for _, report := range a.appReports {
+		if report.CSV != "" {
+			reports = append(reports, report)
+		}
+	}
 	return a.writeJSON(sweepCoverageName, struct {
 		Version    int                    `json:"version"`
 		Start      time.Time              `json:"start"`
@@ -170,7 +204,35 @@ func (a *sweepArtifacts) writeRunManifest(status, combined string, replace bool)
 		Canonical  string                 `json:"combined_csv,omitempty"`
 		Ownership  string                 `json:"ownership"`
 		Directions []sweepDirectionRecord `json:"directions"`
-	}{1, a.start, a.end, status, combined, sweepOwnershipNote, a.records}, replace)
+		AppReports []sweepAppReportRecord `json:"app_reports,omitempty"`
+	}{1, a.start, a.end, status, combined, sweepOwnershipNote, a.records, reports}, replace)
+}
+
+// Called for an app immediately after its destination scan (the plan always
+// finishes its source first), or during salvage after all workers have joined.
+// Do not hold the manifest lock while copying potentially very large CSVs.
+func (a *sweepArtifacts) finishAppReport(i int) (sweepAppReportRecord, error) {
+	a.manifestMu.Lock()
+	existing := a.appReports[i]
+	src, dst := a.records[2*i], a.records[2*i+1]
+	a.manifestMu.Unlock()
+	if existing.CSV != "" || (src.CSV == "" && dst.CSV == "") {
+		return sweepAppReportRecord{}, nil
+	}
+	name, err := a.writeAppReport(i, src, dst)
+	if err != nil {
+		return sweepAppReportRecord{}, fmt.Errorf("creating shareable CSV for %s: %w", src.Application, err)
+	}
+	coverage := "complete"
+	if src.Status != "complete" || dst.Status != "complete" {
+		coverage = "partial"
+	}
+	record := sweepAppReportRecord{src.Application, src.LabelHref, name, coverage, src.Status, dst.Status}
+	a.manifestMu.Lock()
+	defer a.manifestMu.Unlock()
+	a.appReports[i] = record
+	// The CSV is durable and can be downloaded even if updating the index fails.
+	return record, a.writeRunManifest("in progress", "", true)
 }
 
 type sweepEndpoint struct{ Name, Class string }
@@ -186,6 +248,7 @@ type sweepCounts struct {
 
 type sweepDirectionWriter struct {
 	a                *sweepArtifacts
+	slot             int
 	record           *sweepDirectionRecord
 	base             string
 	edges            map[sweepEdge]sweepCounts
@@ -205,15 +268,24 @@ func (a *sweepArtifacts) beginDirection(index int, direction string) *sweepDirec
 	if direction == "destination" {
 		offset++
 	}
-	rec := &a.records[offset]
+	a.manifestMu.Lock()
+	defer a.manifestMu.Unlock()
+	rec := a.records[offset]
 	if rec.Status != "not started" {
 		w.err = fmt.Errorf("sweep direction already started")
 		return w
 	}
 	rec.Status = "in progress"
-	w.record = rec
+	a.records[offset] = rec
+	w.slot = offset
+	w.record = &rec // private until finish; other writers may be serializing a manifest
+	w.base = sweepAppStem(index, rec.Application) + "-" + direction
+	return w
+}
+
+func sweepAppStem(index int, name string) string {
 	var slug strings.Builder
-	for _, c := range rec.Application {
+	for _, c := range name {
 		if slug.Len() >= 36 {
 			break
 		}
@@ -224,8 +296,7 @@ func (a *sweepArtifacts) beginDirection(index int, direction string) *sweepDirec
 			slug.WriteByte('_')
 		}
 	}
-	w.base = fmt.Sprintf("%06d-%s-%s", index+1, slug.String(), direction)
-	return w
+	return fmt.Sprintf("%06d-%s", index+1, slug.String())
 }
 
 func endpointForSweep(labels []illumio.FlowLabel, managed bool) (sweepEndpoint, []string) {
@@ -314,11 +385,15 @@ func (w *sweepDirectionWriter) startDetail() error {
 	}
 	w.raw = p
 	w.csv = csv.NewWriter(p.f)
+	return w.csv.Write(w.a.detailHeader())
+}
+
+func (a *sweepArtifacts) detailHeader() []string {
 	header := []string{"First Detected", "Last Detected", "Source IP", "Destination IP", "FQDN", "Port", "Protocol", "Process Name", "Policy Decision", "Draft Policy Decision", "Traffic Scope", "Flows", "Source Workload Href", "Destination Workload Href", "Source Labels JSON", "Destination Labels JSON", "Window Start UTC", "Window End Exclusive UTC", "Extraction Status"}
-	for _, k := range w.a.keys {
+	for _, k := range a.keys {
 		header = append(header, "Src "+k, "Dst "+k)
 	}
-	return w.csv.Write(header)
+	return header
 }
 func (w *sweepDirectionWriter) detailRow(win ExtractionWindow, f illumio.TrafficFlow) error {
 	src, err := json.Marshal(f.SrcLabels)
@@ -388,13 +463,27 @@ func (w *sweepDirectionWriter) edgeRow(e sweepEdge, v sweepCounts, status string
 	return sweepCells([]string{w.record.Application, w.record.LabelHref, w.record.Direction, e.Src.Name, e.Src.Class, e.Dst.Name, e.Dst.Class, strconv.Itoa(e.Proto), strconv.Itoa(e.Port), e.Policy, e.Draft, strconv.FormatInt(v.Rows, 10), strconv.FormatInt(v.Flows, 10), sweepTime(v.First), sweepTime(v.Last), status, e.Ownership})
 }
 
+// A write failure is not a missing PCE interval: discard the unfinished
+// detail file and never advertise it as a valid partial traffic report.
+func (w *sweepDirectionWriter) abort() {
+	if w.raw != nil {
+		w.raw.discard()
+	}
+	if w.record != nil {
+		w.record.Status = "artifact error"
+		w.a.manifestMu.Lock()
+		w.a.records[w.slot] = *w.record
+		w.a.manifestMu.Unlock()
+	}
+}
+
 func (w *sweepDirectionWriter) finish(missing []ExtractionWindow, interruption error) (files sweepFileSet, err error) {
 	if w.record == nil {
 		return files, w.err
 	}
 	defer func() {
 		if err != nil {
-			w.record.Status = "artifact error"
+			w.abort()
 		}
 	}()
 	if w.raw != nil {
@@ -476,9 +565,12 @@ func (w *sweepDirectionWriter) finish(missing []ExtractionWindow, interruption e
 	if err != nil {
 		return files, err
 	}
-	*w.record = rec
 	// Publish the manifest last, after every artifact it names is durable.
-	// Thus an unexpected restart still leaves a useful list of completed work.
+	// A concurrent finisher must not replace it with an older snapshot.
+	w.a.manifestMu.Lock()
+	defer w.a.manifestMu.Unlock()
+	*w.record = rec
+	w.a.records[w.slot] = rec
 	if err = w.a.writeRunManifest("in progress", "", true); err != nil {
 		return files, err
 	}

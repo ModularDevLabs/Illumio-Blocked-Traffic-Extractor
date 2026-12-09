@@ -194,6 +194,8 @@ func (p *trafficWire) labels() []FlowLabel {
 				label.Key = p.text()
 			case "value":
 				label.Value = p.text()
+			case "href":
+				label.Href = p.text()
 			default:
 				p.skip()
 			}

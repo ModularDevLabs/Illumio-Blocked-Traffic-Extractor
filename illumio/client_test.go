@@ -94,7 +94,7 @@ func TestFetchDayOfTrafficParsesTimestampRangeAndCleansUp(t *testing.T) {
 		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/query-123/download"):
 			body = `[{
 				"src":{"ip":"10.0.0.1","workload":{"href":"/workloads/1","labels":[{"key":"env","value":"Prod"}]}},
-				"dst":{"ip":"10.0.0.2","workload":{"href":"/workloads/2","labels":[{"key":"app","value":"API"}]}},
+				"dst":{"ip":"10.0.0.2","workload":{"href":"/workloads/2","labels":[{"key":"app","value":"API","href":"/orgs/1/labels/17"}]}},
 				"service":{"port":443,"proto":6},
 				"num_connections":7,
 				"policy_decision":"blocked",
@@ -134,7 +134,7 @@ func TestFetchDayOfTrafficParsesTimestampRangeAndCleansUp(t *testing.T) {
 	if flows[0].SrcWorkloadHref != "/workloads/1" || len(flows[0].SrcLabels) != 1 || flows[0].SrcLabels[0].Key != "env" || flows[0].SrcLabels[0].Value != "Prod" {
 		t.Fatalf("source workload/labels were not preserved: %#v", flows[0])
 	}
-	if flows[0].DstWorkloadHref != "/workloads/2" || len(flows[0].DstLabels) != 1 || flows[0].DstLabels[0].Key != "app" || flows[0].DstLabels[0].Value != "API" {
+	if flows[0].DstWorkloadHref != "/workloads/2" || len(flows[0].DstLabels) != 1 || flows[0].DstLabels[0].Key != "app" || flows[0].DstLabels[0].Value != "API" || flows[0].DstLabels[0].Href != "/orgs/1/labels/17" {
 		t.Fatalf("destination workload/labels were not preserved: %#v", flows[0])
 	}
 	if !deleted {

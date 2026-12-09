@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +28,104 @@ func testSweepFiles(t *testing.T, details bool) (*sweepArtifacts, ExtractionWind
 	}
 	t.Cleanup(a.Close)
 	return a, ExtractionWindow{Start: start, EndExclusive: end}
+}
+
+// Concurrent workers must publish completed files independently, without
+// changing the bytes a serial sweep would have written.
+func TestSweepArtifactsConcurrentDirections(t *testing.T) {
+	a, win := testSweepFiles(t, true)
+	serial, _ := testSweepFiles(t, true)
+	row := testSweepFlow(a.apps[0].Value, "B", 17, win)
+	row2 := row
+	row2.NumConnections = 23
+	type job struct {
+		app  int
+		axis string
+		rows []illumio.TrafficFlow
+	}
+	jobs := []job{{0, "source", []illumio.TrafficFlow{row, row2}}, {1, "source", nil},
+		{1, "destination", []illumio.TrafficFlow{row, row2}}, {0, "destination", nil}}
+	finish := func(s *sweepArtifacts, j job, wait <-chan struct{}) error {
+		w := s.beginDirection(j.app, j.axis)
+		if err := w.commit(win, j.rows); err != nil {
+			return err
+		}
+		if wait != nil {
+			<-wait
+		}
+		_, err := w.finish(nil, nil)
+		return err
+	}
+	for _, j := range jobs {
+		if err := finish(serial, j, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := serial.finishRun(); err != nil {
+		t.Fatal(err)
+	}
+
+	fast := make(chan error, 2)
+	slow := make(chan error, 1)
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	var wg sync.WaitGroup
+	defer func() { release(); wg.Wait() }()
+	// The first direction in scan order is held back while two others
+	// write and finalize in parallel.
+	for i, j := range jobs[:3] {
+		wg.Go(func() {
+			if i == 0 {
+				slow <- finish(a, j, hold)
+			} else {
+				fast <- finish(a, j, nil)
+			}
+		})
+	}
+	for range 2 {
+		if err := <-fast; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var manifest struct{ Directions []sweepDirectionRecord }
+	readSweepJSON(t, a.Dir, sweepCoverageName, &manifest)
+	if len(manifest.Directions) != 4 || manifest.Directions[0].CSV != "" {
+		t.Fatalf("early manifest published unfinished output: %+v", manifest)
+	}
+	for _, record := range manifest.Directions[2:] {
+		if record.Status != "complete" || record.Detail == "" || int64(len(readSweepCSV(t, a.Dir, record.Detail))) != record.Rows {
+			t.Fatalf("finished direction not ready independently: %+v", record)
+		}
+	}
+	release()
+	if err := <-slow; err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	if err := finish(a, jobs[3], nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.finishRun(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(serial.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parallelFiles, err := os.ReadDir(a.Dir)
+	if err != nil || len(parallelFiles) != len(files) {
+		t.Fatalf("unexpected file set: %v %v", parallelFiles, err)
+	}
+	for _, f := range files {
+		want, err := os.ReadFile(filepath.Join(serial.Dir, f.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(a.Dir, f.Name()))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("parallel artifact %s differs from serial artifact: %v", f.Name(), err)
+		}
+	}
 }
 func testSweepFlow(src, dst string, flows int, win ExtractionWindow) illumio.TrafficFlow {
 	f := illumio.TrafficFlow{SrcIP: "192.0.2.1", DstIP: "203.0.113.2", Proto: 6, DstPort: 9300, PolicyDecision: "allowed", DraftDecision: "blocked", ProcessName: "svc", NumConnections: flows, FirstDetected: win.Start.Add(time.Minute), LastDetected: win.Start.Add(2 * time.Minute)}
@@ -265,6 +365,32 @@ func TestSweepUncertainLabelRetainedOnlyInDirection(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".pending-") {
 			t.Fatal(e.Name())
 		}
+	}
+}
+
+func TestSweepAbortDiscardsOnlyDamagedDirection(t *testing.T) {
+	a, win := testSweepFiles(t, true)
+	bad := a.beginDirection(0, "source")
+	good := a.beginDirection(1, "destination")
+	row := testSweepFlow(a.apps[0].Value, "B", 16, win)
+	for _, w := range []*sweepDirectionWriter{bad, good} {
+		if err := w.commit(win, []illumio.TrafficFlow{row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bad.abort()
+	if _, err := a.root.Stat(bad.raw.name); !os.IsNotExist(err) {
+		t.Fatalf("damaged staging file was not discarded: %v", err)
+	}
+	f, err := good.finish(nil, nil)
+	if err != nil || len(readSweepCSV(t, a.Dir, f.Detail)) != 1 {
+		t.Fatal("unrelated traffic file was not preserved", err)
+	}
+	var manifest struct{ Directions []sweepDirectionRecord }
+	readSweepJSON(t, a.Dir, sweepCoverageName, &manifest)
+	failed := manifest.Directions[0]
+	if failed.Status != "artifact error" || failed.Detail != "" || failed.CSV != "" {
+		t.Fatalf("damaged report was advertised: %+v", failed)
 	}
 }
 

@@ -779,7 +779,29 @@ func main() {
 	openBrowser := flag.Bool("open-browser", defaultOpenBrowser, "Automatically open the local web UI in a browser")
 	runTemplate := flag.String("run-template", "", "Run a saved report template by name or ID, then exit")
 	schedulerOnly := flag.Bool("scheduler-only", false, "Run scheduled templates without starting the web UI")
+	var previousSweep string
+	flag.Func("combine-app-sweep", "Create per-app CSVs from an existing sweep folder, offline, then exit", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return errors.New("specify the sweep folder containing sweep-coverage.json")
+		}
+		previousSweep = value
+		return nil
+	})
 	flag.Parse()
+	if previousSweep != "" {
+		if *schedulerOnly || *runTemplate != "" {
+			log.Fatal("--combine-app-sweep cannot be used with scheduler or template modes")
+		}
+		dir, count, err := convertSweepFolder(previousSweep)
+		if err != nil {
+			if count > 0 {
+				log.Printf("Saved %d application report(s) in %s before the error.", count, dir)
+			}
+			log.Fatal(err)
+		}
+		fmt.Printf("Saved %d application report(s) in %s\n", count, dir)
+		return
+	}
 	lock, err := acquireInstanceLock()
 	if err != nil {
 		log.Fatal(err)

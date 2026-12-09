@@ -8,7 +8,7 @@ const SweepView = (() => {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(end) || !Number.isFinite(time) || dateOnly(time) !== end || end < '0002-01-01' || end > yesterday(now)) return null;
         return [dateOnly(time - 29 * day), end];
     }
-    const direction = value => value === 'source' ? 'Source (outbound)' : value === 'destination' ? 'Destination (inbound)' : String(value || '');
+    const direction = value => value === 'source' ? 'Source (outbound)' : value === 'destination' ? 'Destination (inbound)' : value === 'both' ? 'Both directions' : String(value || '');
     function artifactURL(value, origin) {
         if (typeof value !== 'string') return null;
         try {
@@ -26,9 +26,10 @@ const SweepView = (() => {
         }
         return incoming;
     }
-    function outputPage(outputs, search, page, size) {
+    function outputPage(outputs, search, page, size, appReportsOnly = false) {
         const needle = String(search).trim().toLowerCase();
-        const matching = !needle ? outputs : outputs.filter(item => [item.app, direction(item.direction), item.name].some(value => String(value || '').toLowerCase().includes(needle)));
+        const visible = appReportsOnly ? outputs.filter(item => item.kind === 'app_report') : outputs;
+        const matching = !needle ? visible : visible.filter(item => [item.app, direction(item.direction), item.name].some(value => String(value || '').toLowerCase().includes(needle)));
         const pages = Math.max(1, Math.ceil(matching.length / size));
         page = Math.min(Math.max(0, page), pages - 1);
         return {items: matching.slice(page * size, (page + 1) * size), total: matching.length, pages, page};
@@ -38,7 +39,8 @@ const SweepView = (() => {
         if (extractorProfile && names.includes(extractorProfile)) return extractorProfile;
         return names.length === 1 ? names[0] : '';
     }
-    return {yesterday, range, direction, artifactURL, mergeArtifacts, outputPage, preferredProfile};
+    const concurrency = n => [1, 2, 3].includes(Number(n)) ? Number(n) : null;
+    return {yesterday, range, direction, artifactURL, mergeArtifacts, outputPage, preferredProfile, concurrency};
 })();
 
 (() => {
@@ -67,7 +69,7 @@ const SweepView = (() => {
     function updateControls() {
         const active = !!state?.running || ['discovering','running','cancelling'].includes(state?.status);
         $('startBtn').disabled = pending || !reachable || active || !$('profile').value ||
-            !$('savePath').value.trim() || !SweepView.range($('endDate').value);
+            !$('savePath').value.trim() || !SweepView.range($('endDate').value) || !SweepView.concurrency($('concurrency').value);
         $('runFields').disabled = active || pending;
         $('detail').disabled = active || pending;
         $('cancelBtn').hidden = !active;
@@ -79,7 +81,8 @@ const SweepView = (() => {
         updateControls();
     }
     function renderFiles() {
-        const rows = SweepView.outputPage(artifacts, $('search').value, page, 25);
+        const appReportsOnly = $('fileView').value === 'app';
+        const rows = SweepView.outputPage(artifacts, $('search').value, page, 25, appReportsOnly);
         page = rows.page;
         const nodes = document.createDocumentFragment();
         for (const item of rows.items) {
@@ -91,18 +94,33 @@ const SweepView = (() => {
             if (url) { link.href = url; link.download = ''; }
             const description = document.createElement('span');
             description.className = 'muted text-sm';
-            description.textContent = [item.app, SweepView.direction(item.direction), item.coverage].filter(Boolean).join(' · ');
+            description.textContent = [item.app, item.kind === 'app_report' ? 'App report to share' : SweepView.direction(item.direction), item.coverage].filter(Boolean).join(' · ');
             li.append(link, description);
             nodes.appendChild(li);
         }
         $('outputList').replaceChildren(nodes);
         $('outputTools').hidden = artifacts.length === 0;
         $('emptyOutputs').hidden = artifacts.length > 0;
-        $('resultCount').textContent = !artifacts.length ? '' : (!rows.total ? 'No matching files.' :
+        const empty = appReportsOnly && !$('search').value.trim() ?
+            'No app reports available yet. Select All files to see the available directional exports and coverage.' : 'No matching files.';
+        $('resultCount').textContent = !artifacts.length ? '' : (!rows.total ? empty :
             rows.total.toLocaleString() + ' file' + (rows.total === 1 ? '' : 's') + (rows.pages > 1 ? ' · Page ' + (page+1) + ' of ' + rows.pages : ''));
         $('pager').hidden = rows.pages <= 1;
         $('prevPage').disabled = page === 0;
         $('nextPage').disabled = page + 1 >= rows.pages;
+    }
+    function renderActiveQueries(reply, limit) {
+        const queries = !reply.running ? [] : Array.isArray(reply.active_queries) ? reply.active_queries :
+            reply.current_app ? [{app:reply.current_app, direction:reply.current_direction}] : [];
+        const list = $('activeQueries');
+        list.replaceChildren();
+        for (const query of queries) {
+            const item = document.createElement('li');
+            item.textContent = [query.app, SweepView.direction(query.direction)].filter(Boolean).join(' · ');
+            list.appendChild(item);
+        }
+        $('activeQueryStatus').hidden = !reply.running;
+        $('activeQueryCount').textContent = reply.running ? 'Active directions: ' + queries.length + (limit ? ' of ' + limit + ' slots' : '') : '';
     }
     function accept(reply, cursor) {
         const previousRun = state?.run_id;
@@ -115,12 +133,16 @@ const SweepView = (() => {
         const hasRun = !!reply.run_id || (reply.status && reply.status !== 'idle');
         $('statusLabel').textContent = statusNames[reply.status] || 'No sweep running';
         $('runProgress').hidden = !hasRun;
+        const limit = SweepView.concurrency(reply.concurrency);
+        if (reply.running && limit) $('concurrency').value = String(limit);
+        if (reply.running && typeof reply.include_detail === 'boolean') $('detail').checked = reply.include_detail;
         $('activity').textContent = hasRun ? [reply.profile_name, reply.start_date && reply.end_date ? reply.start_date + ' through ' + reply.end_date + ' UTC' : '',
-            reply.order === 'per_app' ? 'Both directions per application' : reply.order === 'sources_first' ? 'All sources before destinations' : ''].filter(Boolean).join(' · ') : '';
+            reply.order === 'per_app' ? 'Both directions per application' : reply.order === 'sources_first' ? 'All sources before destinations' : '',
+            limit ? 'Concurrency limit: ' + limit : ''].filter(Boolean).join(' · ') : '';
         const total = reply.apps_total || 0, done = reply.apps_done || 0;
-        $('progressText').textContent = [(reply.directions_done || 0).toLocaleString() + ' of ' + (total * 2).toLocaleString() + ' directional queries processed',
-            done.toLocaleString() + ' of ' + total.toLocaleString() + ' applications processed in both directions',
-            reply.running ? [reply.current_app, SweepView.direction(reply.current_direction)].filter(Boolean).join(' · ') : ''].filter(Boolean).join(' · ');
+        $('progressText').textContent = [(reply.directions_done || 0).toLocaleString() + ' of ' + (total * 2).toLocaleString() + ' directions processed',
+            done.toLocaleString() + ' of ' + total.toLocaleString() + ' applications processed in both directions'].join(' · ');
+        renderActiveQueries(reply, limit);
         const progress = $('appProgress');
         progress.max = Math.max(1, total * 2);
         if (!total && reply.running) progress.removeAttribute('value'); else progress.value = reply.directions_done || 0;
@@ -145,6 +167,7 @@ const SweepView = (() => {
         } catch (_) {
             if (version === epoch) {
                 reachable = false; updateControls();
+                $('activeQueryStatus').hidden = true;
                 show('connectionNotice', 'Cannot reach the local extractor. The sweep may still be running. Reconnecting…');
             }
         } finally {
@@ -161,6 +184,7 @@ const SweepView = (() => {
         } catch (err) {
             if (err.name === 'AbortError' || err instanceof TypeError) {
                 reachable = false;
+                $('activeQueryStatus').hidden = true;
                 show('actionNotice', 'The request could not be confirmed. Checking the current run before you try again…');
             } else show('actionNotice', err.message);
         } finally {
@@ -182,6 +206,7 @@ const SweepView = (() => {
     $('endDate').value = $('endDate').max;
     $('endDate').addEventListener('input', updateRange);
     $('savePath').addEventListener('input', updateControls);
+    $('concurrency').addEventListener('change', updateControls);
     $('profile').addEventListener('change', () => {
         const path = profiles[$('profile').value]?.save_path || '';
         if (!$('savePath').value || $('savePath').value === $('savePath').dataset.suggested) $('savePath').value = path;
@@ -191,12 +216,13 @@ const SweepView = (() => {
     $('runForm').addEventListener('submit', event => {
         event.preventDefault();
         if ($('startBtn').disabled) return;
-        action('start', {profile_name:$('profile').value, end_date:$('endDate').value, save_path:$('savePath').value.trim(), order:$('order').value, include_detail:$('detail').checked});
+        action('start', {profile_name:$('profile').value, end_date:$('endDate').value, save_path:$('savePath').value.trim(), order:$('order').value, concurrency:SweepView.concurrency($('concurrency').value), include_detail:$('detail').checked});
     });
     $('cancelBtn').addEventListener('click', () => {
         if (!$('cancelBtn').disabled && window.confirm('Stop this sweep? Files already saved will stay in the output folder.')) action('cancel', {run_id:state.run_id});
     });
     $('search').addEventListener('input', () => { page = 0; renderFiles(); });
+    $('fileView').addEventListener('change', () => { page = 0; renderFiles(); });
     $('prevPage').addEventListener('click', () => { --page; renderFiles(); });
     $('nextPage').addEventListener('click', () => { ++page; renderFiles(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(0); });

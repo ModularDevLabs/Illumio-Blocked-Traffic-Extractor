@@ -5,6 +5,7 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 const code = readFileSync(path.join(__dirname, '../../frontend/app-sweep.js'), 'utf8');
+const html = readFileSync(path.join(__dirname, '../../frontend/app-sweep.html'), 'utf8');
 const helpers = vm.runInNewContext(code + '; SweepView', { URL });
 const plain = x => JSON.parse(JSON.stringify(x));
 
@@ -34,6 +35,20 @@ test('artifact URLs must point to the local sweep download endpoint', () => {
   for (const bad of ['http://example.com/api/app-sweep/artifact', '/api/start','javascript:alert(1)','//evil.example/','http://evil@localhost:18443/api/app-sweep/artifact']) assert.equal(helpers.artifactURL(bad, origin),null);
 });
 
+test('shareable view filters by artifact kind before searching and paging, even with partial and similar filenames', () => {
+  const rows = [
+    {name:'Payments-source.traffic.csv', app:'Payments', direction:'source'},
+    {name:'Payments-traffic_PARTIAL.csv', app:'Payments', direction:'both', kind:'app_report', coverage:'partial'},
+    {name:'Billing-dependencies.csv', app:'Billing', direction:'both', kind:'app_report'},
+    {name:'dependencies.csv'}, {name:'sweep-coverage.json'},
+  ];
+  assert.match(html, /<select id="fileView"><option value="app" selected>/);
+  assert.equal(helpers.outputPage(rows, '', 0, 50, true).total, 2);
+  assert.equal(helpers.outputPage(rows, '', 0, 50, false).total, 5);
+  assert.deepEqual(plain(helpers.outputPage(rows,'payments',5,1,true).items), [rows[1]]);
+  assert.deepEqual(plain(helpers.outputPage(rows,'',1,1,true).items), [rows[2]]);
+});
+
 test('profile selection never silently picks a different PCE from multiple options', () => {
   const names = ['A', 'B'];
   assert.equal(helpers.preferredProfile(names,'A','B'), 'A');
@@ -43,7 +58,15 @@ test('profile selection never silently picks a different PCE from multiple optio
   assert.equal(helpers.preferredProfile([],'',''), '');
 });
 
-test('controller uses saved profiles, conservative defaults, live status and per-run cancellation', async () => {
+test('sweep form defaults to three concurrent queries with detailed traffic exports enabled', () => {
+  const limit = html.match(/<select id="concurrency"[^>]*>([\s\S]*?)<\/select>/)[1];
+  assert.deepEqual(Array.from(limit.matchAll(/value="(\d)"/g), m => m[1]), ['1', '2', '3']);
+  assert.match(limit, /value="3" selected/);
+  assert.match(html, /<input[^>]*id="detail"[^>]*\bchecked\b/);
+  for (const invalid of ['', 0, '4', '2.5', 'not-a-number']) assert.equal(helpers.concurrency(invalid), null);
+});
+
+test('controller handles concurrent active directions, progressive files, configurable payload and per-run cancellation', async () => {
   const nodes = new Map(), calls = [];
   class Node {
     constructor(tag) {this.tag = tag; this.handlers = {}; this.dataset = {}; this.value = ''; this.children = []; this.checked=false; this.classList = {toggle(){}};}
@@ -63,6 +86,8 @@ test('controller uses saved profiles, conservative defaults, live status and per
   const get = document.getElementById, window = new Node('window');
   window.confirm = ()=>true;
   get('order').value='sources_first';
+  get('fileView').value='app';
+  get('concurrency').value='3';get('detail').checked=true;
   let timerID=0;
   let status={status:'idle',running:false};
   const timers = new Map();
@@ -78,7 +103,9 @@ test('controller uses saved profiles, conservative defaults, live status and per
       if (failPoll) throw new Error('temporarily unreachable');
       data={...status,artifacts:url.includes('after=1')?[]:status.artifacts};
     }
-    else if (route==='/api/app-sweep/start') data=status={status:'running',running:true,run_id:'c1',app,apps_done:0,apps_total:2,order:'sources_first',directions_done:1,current_app:app,current_direction:'destination',capped_windows:1,artifacts,output_dir:'/fixture/output/sweep'};
+    else if (route==='/api/app-sweep/start') data=status={status:'running',running:true,run_id:'c1',app,apps_done:0,apps_total:2,order:'sources_first',directions_done:1,
+      concurrency:JSON.parse(opts.body).concurrency,include_detail:JSON.parse(opts.body).include_detail,
+      current_app:'stale',active_queries:[{app,direction:'destination'},{app:'Books',direction:'source'}],capped_windows:1,artifacts,output_dir:'/fixture/output/sweep'};
     else if (route==='/api/app-sweep/cancel') data=status={...status,status:'cancelled',running:false};
     else throw Error('unexpected route ' + url);
     return {ok:true,status:200,json:async()=>data};
@@ -101,24 +128,32 @@ test('controller uses saved profiles, conservative defaults, live status and per
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});
   await settle();
   const payload=JSON.parse(calls.find(x=>x.url.endsWith('/start')).opts.body);
-  assert.deepEqual(payload,{profile_name:'fixture',end_date:helpers.yesterday(),save_path:'/fixture/output',order:'sources_first',include_detail:false});
+  assert.deepEqual(payload,{profile_name:'fixture',end_date:helpers.yesterday(),save_path:'/fixture/output',order:'sources_first',concurrency:3,include_detail:true});
   assert.equal(get('startBtn').disabled,true);
   assert.equal(get('runFields').disabled,true);
   assert.equal(get('partialNotice').hidden,false);
-  assert.match(get('progressText').textContent,/1 of 4 directional queries processed/);
-  assert.match(get('progressText').textContent,/A <script> · Destination/);
+  assert.match(get('progressText').textContent,/1 of 4 directions processed/);
+  assert.match(get('activity').textContent,/Concurrency limit: 3/);
+  assert.match(get('activeQueryCount').textContent,/2 of 3 slots/);
+  assert.deepEqual(get('activeQueries').children.map(node=>node.textContent), ['A <script> · Destination (inbound)', 'Books · Source (outbound)']);
+  assert.equal(get('outputList').children[0].children.length,0);
+  assert.match(get('resultCount').textContent,/Select All files/);
+  get('fileView').value='all'; get('fileView').dispatchEvent({type:'change'});
   assert.equal(get('outputList').children[0].children[0].children[0].href,'/api/app-sweep/artifact?name=out.csv&run_id=c1');
-  failPoll=true;await nextPoll(); assert.equal(get('connectionNotice').hidden,false);assert.equal(get('startBtn').disabled,true);
+  failPoll=true;await nextPoll(); assert.equal(get('connectionNotice').hidden,false);assert.equal(get('startBtn').disabled,true);assert.equal(get('activeQueryStatus').hidden,true);
+  status.active_queries=[];
   failPoll=false; window.dispatchEvent({type:'focus'});await nextPoll();
   assert.equal(get('connectionNotice').hidden,true);
+  assert.match(get('activeQueryCount').textContent,/0 of 3 slots/);assert.equal(get('activeQueries').children.length,0);
   assert.ok(calls.some(x=>x.url.includes('run_id=c1&after=1')));
   assert.equal(get('cancelBtn').disabled,false);
   get('cancelBtn').dispatchEvent({type:'click'});await settle();
   assert.deepEqual(JSON.parse(calls.find(x=>x.url.endsWith('/cancel')).opts.body),{run_id:'c1'});
   assert.equal(get('statusLabel').textContent,'Sweep stopped');
+  assert.equal(get('activeQueryStatus').hidden,true);
   assert.equal(get('outputList').children[0].children.length,1);
-  get('order').value='per_app';get('detail').checked=true;
+  get('order').value='per_app';get('detail').checked=false;get('concurrency').value='2';
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});await settle();
   const perApp=JSON.parse(calls.filter(x=>x.url.endsWith('/start')).at(-1).opts.body);
-  assert.equal(perApp.order,'per_app');assert.equal(perApp.include_detail,true);
+  assert.equal(perApp.order,'per_app');assert.equal(perApp.include_detail,false);assert.equal(perApp.concurrency,2);
 });

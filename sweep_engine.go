@@ -87,7 +87,7 @@ func sweepRequest(app illumio.Label, direction string) (illumio.AsyncQueryReques
 	return req, nil
 }
 
-// A sweep handles only one direction at a time. Time ranges are half-open,
+// Each worker handles only one direction at a time. Time ranges are half-open,
 // traversed in order, and only terminal leaves reach the sink. The sink must
 // consume the rows synchronously: the engine retains no prior leaf's rows.
 // Missing leaves carry a reason and no rows; retained caps have RetainedRows>0.

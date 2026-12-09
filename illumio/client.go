@@ -338,10 +338,11 @@ func parseFlowLabels(raw interface{}) []FlowLabel {
 		}
 		key, _ := m["key"].(string)
 		value, _ := m["value"].(string)
+		href, _ := m["href"].(string)
 		if key == "" && value == "" {
 			continue
 		}
-		labels = append(labels, FlowLabel{Key: key, Value: value})
+		labels = append(labels, FlowLabel{Key: key, Value: value, Href: href})
 	}
 
 	return labels

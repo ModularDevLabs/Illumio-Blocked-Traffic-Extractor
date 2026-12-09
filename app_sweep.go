@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,14 +22,24 @@ import (
 )
 
 type appSweepRequest struct {
-	Profile string `json:"profile_name"`
-	EndDate string `json:"end_date"`
-	Folder  string `json:"save_path"`
-	Detail  bool   `json:"include_detail"`
-	Order   string `json:"order"`
+	Profile     string `json:"profile_name"`
+	EndDate     string `json:"end_date"`
+	Folder      string `json:"save_path"`
+	Detail      bool   `json:"include_detail"`
+	Order       string `json:"order"`
+	Concurrency int    `json:"concurrency,omitempty"`
+}
+
+const maxSweepConcurrency = 3
+
+type sweepActiveQuery struct {
+	App       string `json:"app"`
+	Direction string `json:"direction"`
+	index     int    // Distinguish different label hrefs with identical names.
 }
 
 type sweepDownload struct {
+	Kind      string `json:"kind,omitempty"`
 	Name      string `json:"name"`
 	App       string `json:"app"`
 	Direction string `json:"direction"`
@@ -37,25 +48,28 @@ type sweepDownload struct {
 }
 
 type appSweepStatus struct {
-	Running        bool            `json:"running"`
-	Status         string          `json:"status"`
-	RunID          string          `json:"run_id"`
-	Profile        string          `json:"profile_name"`
-	StartDate      string          `json:"start_date"`
-	EndDate        string          `json:"end_date"`
-	App            string          `json:"current_app"`
-	Direction      string          `json:"current_direction"`
-	AppsTotal      int             `json:"apps_total"`
-	AppsDone       int             `json:"apps_done"`
-	DirectionsDone int             `json:"directions_done"`
-	Order          string          `json:"order"`
-	Complete       int             `json:"complete_windows"`
-	Capped         int             `json:"capped_windows"`
-	Missing        int             `json:"missing_windows"`
-	OutputDir      string          `json:"output_dir"`
-	Message        string          `json:"message"`
-	Artifacts      []sweepDownload `json:"artifacts"`
-	ArtifactCount  int             `json:"artifact_count"`
+	Running        bool               `json:"running"`
+	Status         string             `json:"status"`
+	RunID          string             `json:"run_id"`
+	Profile        string             `json:"profile_name"`
+	StartDate      string             `json:"start_date"`
+	EndDate        string             `json:"end_date"`
+	App            string             `json:"current_app"`
+	Direction      string             `json:"current_direction"`
+	AppsTotal      int                `json:"apps_total"`
+	AppsDone       int                `json:"apps_done"`
+	DirectionsDone int                `json:"directions_done"`
+	Order          string             `json:"order"`
+	Concurrency    int                `json:"concurrency"`
+	Detail         bool               `json:"include_detail"`
+	ActiveQueries  []sweepActiveQuery `json:"active_queries"`
+	Complete       int                `json:"complete_windows"`
+	Capped         int                `json:"capped_windows"`
+	Missing        int                `json:"missing_windows"`
+	OutputDir      string             `json:"output_dir"`
+	Message        string             `json:"message"`
+	Artifacts      []sweepDownload    `json:"artifacts"`
+	ArtifactCount  int                `json:"artifact_count"`
 }
 
 type appSweepManager struct {
@@ -145,6 +159,7 @@ func (m *appSweepManager) snapshot(id string, offset int) appSweepStatus {
 	}
 	s.ArtifactCount = len(s.Artifacts)
 	s.Artifacts = append([]sweepDownload{}, s.Artifacts[offset:]...)
+	s.ActiveQueries = append([]sweepActiveQuery{}, s.ActiveQueries...)
 	return s
 }
 
@@ -152,12 +167,17 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) || !requireSameOrigin(w, r) {
 		return
 	}
-	var req appSweepRequest
+	// Clients predating configurable concurrency keep their sequential behavior.
+	req := appSweepRequest{Concurrency: 1}
 	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeJSONError(w, 400, err.Error())
 		return
 	}
 	req.Profile = strings.TrimSpace(req.Profile)
+	if req.Concurrency < 1 || req.Concurrency > maxSweepConcurrency {
+		writeJSONError(w, 400, fmt.Sprintf("concurrency must be between 1 and %d", maxSweepConcurrency))
+		return
+	}
 	if req.Order == "" {
 		req.Order = "sources_first"
 	}
@@ -213,6 +233,8 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 	m.done = done
 	m.status = appSweepStatus{Running: true, Status: "discovering", RunID: rand.Text(), Profile: req.Profile, StartDate: start.Format(time.DateOnly), EndDate: end.AddDate(0, 0, -1).Format(time.DateOnly), Message: "Loading application labels from the selected profile."}
 	m.status.Order = req.Order
+	m.status.Concurrency = req.Concurrency
+	m.status.Detail = req.Detail
 	result := m.status
 	m.mu.Unlock()
 	state.Mu.Unlock()
@@ -251,7 +273,72 @@ func (m *appSweepManager) update(fn func(*appSweepStatus)) {
 	fn(&m.status)
 }
 
-func (m *appSweepManager) publish(name, app, direction, coverage string) {
+func (m *appSweepManager) trackDirection(q sweepActiveQuery) func() {
+	m.update(func(s *appSweepStatus) {
+		s.ActiveQueries = append(s.ActiveQueries, q)
+		s.App, s.Direction = s.ActiveQueries[0].App, s.ActiveQueries[0].Direction
+		if s.Status != "cancelling" {
+			s.Message = "Querying " + q.App + " as " + q.Direction + "."
+		}
+	})
+	return func() {
+		m.update(func(s *appSweepStatus) {
+			s.ActiveQueries = slices.DeleteFunc(s.ActiveQueries, func(v sweepActiveQuery) bool { return v == q })
+			s.App, s.Direction = "", ""
+			if len(s.ActiveQueries) > 0 {
+				s.App, s.Direction = s.ActiveQueries[0].App, s.ActiveQueries[0].Direction
+			}
+		})
+	}
+}
+
+// Each worker owns one app at a time and waits for each query (including
+// splits) to finish before submitting another. In sources-first mode the
+// phase boundary is a barrier, not just a preferred queue order.
+func runSweepPlan(ctx context.Context, apps, limit int, order string, direction func(context.Context, int, string) error) error {
+	workCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	phase := func(directions ...string) {
+		jobs := make(chan int)
+		var workers sync.WaitGroup
+		for range min(limit, apps) {
+			workers.Go(func() {
+				for i := range jobs {
+					for _, axis := range directions {
+						if workCtx.Err() != nil {
+							return
+						}
+						if err := direction(workCtx, i, axis); err != nil {
+							cancel(err)
+							return
+						}
+					}
+				}
+			})
+		}
+	dispatch:
+		for i := range apps {
+			select {
+			case <-workCtx.Done():
+				break dispatch
+			case jobs <- i:
+			}
+		}
+		close(jobs)
+		workers.Wait()
+	}
+	if order == "per_app" {
+		phase(sweepSource, sweepDestination)
+	} else {
+		phase(sweepSource)
+		if workCtx.Err() == nil {
+			phase(sweepDestination)
+		}
+	}
+	return context.Cause(workCtx)
+}
+
+func (m *appSweepManager) publish(name, app, direction, coverage, kind string) {
 	if name == "" {
 		return
 	}
@@ -262,7 +349,7 @@ func (m *appSweepManager) publish(name, app, direction, coverage string) {
 	}
 	m.allowed[name] = true
 	query := url.Values{"run_id": {m.status.RunID}, "name": {name}}
-	m.status.Artifacts = append(m.status.Artifacts, sweepDownload{Name: name, App: app, Direction: direction, Coverage: coverage, URL: "/api/app-sweep/artifact?" + query.Encode()})
+	m.status.Artifacts = append(m.status.Artifacts, sweepDownload{Name: name, App: app, Direction: direction, Coverage: coverage, Kind: kind, URL: "/api/app-sweep/artifact?" + query.Encode()})
 }
 
 func (m *appSweepManager) download(w http.ResponseWriter, r *http.Request) {
@@ -337,22 +424,17 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		m.status.Status = "running"
 	}
 	m.mu.Unlock()
-	partial := false
-	var runErr error
-	for step := 0; step < 2*len(apps); step++ {
-		i, axis := step%len(apps), step/len(apps)
-		if req.Order == "per_app" {
-			i, axis = step/2, step%2
+	publishApp := func(i int) error {
+		report, err := a.finishAppReport(i)
+		if report.CSV != "" {
+			m.publish(report.CSV, report.Application, "both", report.Coverage, "app_report")
 		}
-		app, direction := apps[i], [2]string{sweepSource, sweepDestination}[axis]
-		if ctx.Err() != nil {
-			break
-		}
-		m.update(func(s *appSweepStatus) {
-			s.App = app.Value
-			s.Direction = direction
-			s.Message = "Querying " + app.Value + " as " + direction + "."
-		})
+		return err
+	}
+	runErr := runSweepPlan(ctx, len(apps), req.Concurrency, req.Order, func(ctx context.Context, i int, direction string) error {
+		app := apps[i]
+		untrack := m.trackDirection(sweepActiveQuery{App: app.Value, Direction: direction, index: i})
+		defer untrack()
 		w := a.beginDirection(i, direction)
 		var gaps []ExtractionWindow
 		capped := false
@@ -385,25 +467,27 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 			})
 		})
 		if sinkErr != nil {
-			runErr = fmt.Errorf("saving %s (%s): %w", app.Value, direction, sinkErr)
-			break
+			w.abort()
+			return fmt.Errorf("saving %s (%s): %w", app.Value, direction, sinkErr)
 		}
 		coverage := "complete"
 		if capped || len(gaps) > 0 || visitErr != nil {
-			partial = true
 			coverage = "partial"
 		}
 		fs, e := w.finish(gaps, visitErr)
 		if e != nil {
-			runErr = fmt.Errorf("saving %s (%s): %w", app.Value, direction, e)
-			break
+			return fmt.Errorf("saving %s (%s): %w", app.Value, direction, e)
 		}
 		for _, name := range []string{fs.CSV, fs.Coverage, fs.Detail} {
-			m.publish(name, app.Value, direction, coverage)
+			m.publish(name, app.Value, direction, coverage, "")
+		}
+		if direction == sweepDestination {
+			if err := publishApp(i); err != nil {
+				return err
+			}
 		}
 		if visitErr != nil {
-			runErr = visitErr
-			break
+			return visitErr
 		}
 		m.update(func(s *appSweepStatus) {
 			s.DirectionsDone++
@@ -411,28 +495,39 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				s.AppsDone++
 			}
 		})
+		return nil
+	})
+	// After an interruption, make one-sided observations shareable too. Apps
+	// never queried get no file; a missing direction must not imply no traffic.
+	var salvageErr error
+	if runErr != nil {
+		for i := range apps {
+			if err := publishApp(i); err != nil && salvageErr == nil {
+				salvageErr = err
+			}
+		}
 	}
 	summary, e := a.finishRun()
 	result := "complete"
 	switch {
-	case e != nil:
+	case e != nil || salvageErr != nil:
 		result = "failed"
 	case runErr != nil && !errors.Is(runErr, context.Canceled):
 		result = "failed"
 	case ctx.Err() != nil || errors.Is(runErr, context.Canceled):
 		result = "cancelled"
-	case partial || strings.HasSuffix(summary, "_PARTIAL.csv"):
+	case strings.HasSuffix(summary, "_PARTIAL.csv"):
 		result = "partial"
 	}
 	if _, statErr := root.Stat(sweepCoverageName); statErr == nil {
-		m.publish(sweepCoverageName, "", "", result)
+		m.publish(sweepCoverageName, "", "", result, "")
 	}
 	if e == nil {
-		m.publish(summary, "", "", result)
+		m.publish(summary, "", "", result, "")
 	}
 	log.Printf("[app sweep] %s", client.TrafficQueryStatistics())
-	if e != nil {
-		return result, "Could not finalize sweep outputs: " + e.Error()
+	if err := errors.Join(e, salvageErr); err != nil {
+		return result, "Could not finalize sweep outputs: " + err.Error()
 	}
 	if result == "cancelled" {
 		return result, "Sweep stopped. Already published files remain in the output folder; check coverage for unqueried intervals and applications."
