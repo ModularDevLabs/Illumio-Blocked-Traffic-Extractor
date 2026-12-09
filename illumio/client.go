@@ -37,6 +37,9 @@ var (
 	// without identifying a usable job. Do not repeat the POST for this window:
 	// a job may already have been created.
 	ErrUnusableQueryResponse = errors.New("unusable PCE query creation response")
+	// ErrTrafficAccessDenied is a profile/permission failure, not a signal
+	// to subdivide a time window or try the remaining application labels.
+	ErrTrafficAccessDenied = errors.New("PCE denied access to traffic queries")
 )
 
 // TruncatedQueryError carries the PCE's reported counts, not estimates. Rows
@@ -671,7 +674,10 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 			}
 			break
 		}
-		if code == 406 || code == 400 || code == 401 || code == 403 {
+		if code == http.StatusUnauthorized || code == http.StatusForbidden {
+			return nil, fmt.Errorf("%w (HTTP %d)", ErrTrafficAccessDenied, code)
+		}
+		if code == 406 || code == 400 {
 			return nil, fmt.Errorf("PCE rejected request (HTTP %d): %s", code, responseSnippet(data))
 		}
 		if attempt == maxCreateAttempts {
@@ -714,6 +720,9 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 	// 3. Download
 	blockedOnly := len(req.PolicyDecisions) == 1 && strings.EqualFold(req.PolicyDecisions[0], "blocked")
 	flows, code, err := c.downloadExistingTrafficJob(ctx, jobPath+"/download", blockedOnly, logFn, completedStatus.FlowsCount)
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		return nil, fmt.Errorf("%w on result download (HTTP %d)", ErrTrafficAccessDenied, code)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("download PCE query result: %w", err)
 	}

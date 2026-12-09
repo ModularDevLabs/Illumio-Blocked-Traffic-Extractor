@@ -884,6 +884,7 @@ func TestApplicationHeadersUseConsistentNavigationAndThemeControls(t *testing.T)
 		currentHref string
 	}{
 		{"frontend/index.html", "/"},
+		{"frontend/app-sweep.html", "/app-sweep"},
 		{"frontend/summary.html", "/summary"},
 		{"frontend/heatmaps.html", "/heatmaps"},
 		{"frontend/executive-summary.html", "/executive-summary"},
@@ -891,6 +892,7 @@ func TestApplicationHeadersUseConsistentNavigationAndThemeControls(t *testing.T)
 	}
 	wantNavigation := []string{
 		`href="/" class="app-nav-link"`,
+		`href="/app-sweep" class="app-nav-link"`,
 		`href="/summary" class="app-nav-link"`,
 		`href="/heatmaps" class="app-nav-link"`,
 		`href="/executive-summary" class="app-nav-link"`,

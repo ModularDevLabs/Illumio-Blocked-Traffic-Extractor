@@ -1,0 +1,114 @@
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const { test } = require('node:test');
+const vm = require('node:vm');
+
+const html = readFileSync(path.join(__dirname, '../../frontend/app-sweep.html'), 'utf8');
+const code = id => html.match(new RegExp('<script id="' + id + '">([\\s\\S]+?)</script>'))[1];
+const helpers = vm.runInNewContext(code('sweep-helpers') + '; SweepView', { URL });
+const plain = x => JSON.parse(JSON.stringify(x));
+
+test('30 complete dates use UTC across leap days and year boundaries; future/incomplete days are rejected', () => {
+  const now = Date.parse('2024-03-01T00:01:00Z');
+  assert.deepEqual(plain(helpers.range('', now)), ['2024-01-31', '2024-02-29']);
+  assert.deepEqual(plain(helpers.range('2024-01-12', now)), ['2023-12-14', '2024-01-12']);
+  for (const invalid of ['2024-03-01', '2024-03-02', '2023-02-29', '2024-2-01', 'not-a-date']) {
+    assert.equal(helpers.range(invalid, now), null);
+  }
+});
+test('outputs page appends only new files for the same run and replaces a changed run', () => {
+  let outputs = Array.from({length:30}, (_,i) => ({name:i+'.csv', app:i%2?'Books':'Payments', direction:'source'}));
+  const same = {run:'one', after:30};
+  assert.equal(helpers.mergeArtifacts(outputs, {run_id:'one'}, same), outputs);
+  outputs = helpers.mergeArtifacts(outputs, {run_id:'one', artifacts:[{name:'new.csv', app:'Books', direction:'destination'}]}, same);
+  assert.equal(outputs.length,31);
+  assert.equal(helpers.outputPage(outputs,'',1,25).items.length,6);
+  assert.equal(helpers.outputPage(outputs,'inbound',1,25).items[0].name,'new.csv');
+  assert.equal(helpers.outputPage(outputs,'payments',0,25).total,15);
+  const replacement=[{name:'sweep-coverage.json'}];
+  assert.equal(helpers.mergeArtifacts(outputs,{run_id:'two',artifacts:replacement},same), replacement);
+});
+test('artifact URLs must point to the local sweep download endpoint', () => {
+  const origin = 'http://localhost:18443';
+  assert.equal(helpers.artifactURL('/api/app-sweep/artifact?name=x&run_id=1',origin), '/api/app-sweep/artifact?name=x&run_id=1');
+  for (const bad of ['http://example.com/api/app-sweep/artifact', '/api/start','javascript:alert(1)','//evil.example/','http://evil@localhost:18443/api/app-sweep/artifact']) assert.equal(helpers.artifactURL(bad, origin),null);
+});
+
+test('controller uses saved profiles, conservative defaults, live status and per-run cancellation', async () => {
+  const nodes = new Map(), calls = [];
+  class Node {
+    constructor(tag) {this.tag = tag; this.handlers = {}; this.dataset = {}; this.value = ''; this.children = []; this.checked=false; this.classList = {toggle(){}};}
+    addEventListener(type, fn) {this.handlers[type] = fn;}
+    dispatchEvent(event){return this.handlers[event.type]?.(event);}
+    append(...children){this.children.push(...children);}
+    appendChild(child){this.append(child);}
+    add(child){this.append(child);}
+    replaceChildren(...children){this.children = children;}
+    setAttribute(){}
+    removeAttribute(){}
+  }
+  const document = new Node('document');
+  document.body = new Node('body'); document.body.dataset.theme='illumio-light';
+  document.getElementById=id=>{if (!nodes.has(id)) nodes.set(id, new Node(id)); return nodes.get(id);};
+  document.querySelectorAll=()=>[]; document.createElement=tag=>new Node(tag); document.createDocumentFragment=()=>new Node('fragment');
+  const get = document.getElementById, window = new Node('window');
+  window.confirm = ()=>true;
+  get('order').value='sources_first';
+  let timerID=0;
+  let status={status:'idle',running:false};
+  const timers = new Map();
+  let failPoll=false;
+  const fetch = async (url,opts={}) => {
+    calls.push({url,opts});
+    const route=new URL(url,'http://localhost:18443').pathname;
+    const app='A <script>';
+    const artifacts=[{app,name:'out.csv',direction:'source',coverage:'partial',url:'/api/app-sweep/artifact?name=out.csv&run_id=c1'}];
+    let data;
+    if (route==='/api/profiles/get') data={fixture:{save_path:'/fixture/output'}};
+    else if (route==='/api/app-sweep/status'){
+      if (failPoll) throw new Error('temporarily unreachable');
+      data={...status,artifacts:url.includes('after=1')?[]:status.artifacts};
+    }
+    else if (route==='/api/app-sweep/start') data=status={status:'running',running:true,run_id:'c1',app,apps_done:0,apps_total:2,order:'sources_first',directions_done:1,current_app:app,current_direction:'destination',capped_windows:1,artifacts,output_dir:'/fixture/output/sweep'};
+    else if (route==='/api/app-sweep/cancel') data=status={...status,status:'cancelled',running:false};
+    else throw Error('unexpected route ' + url);
+    return {ok:true,status:200,json:async()=>data};
+  };
+  const ctx = vm.createContext({document,window,fetch,location:{origin:'http://localhost:18443'}, URL,URLSearchParams,AbortController,
+    Option:class{},Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},
+    setTimeout:(fn,ms)=>{timers.set(++timerID,{fn,ms});return timerID;},clearTimeout:id=>timers.delete(id)});
+  vm.runInContext(code('sweep-helpers') + code('sweep-controller'), ctx);
+  const settle = ()=>new Promise(resolve=>setImmediate(resolve));
+  const nextPoll=async () => {
+    const timeout=Array.from(timers.entries()).find(([,v])=>v.ms===0 || v.ms===2000 || v.ms===5000);
+    assert.ok(timeout,'missing scheduled poll');
+    timers.delete(timeout[0]); await timeout[1].fn(); await settle();
+  };
+  await settle();
+  assert.equal(get('startBtn').disabled,false);
+  assert.equal(get('savePath').value,'/fixture/output');
+  get('runForm').dispatchEvent({type:'submit',preventDefault(){}});
+  await settle();
+  const payload=JSON.parse(calls.find(x=>x.url.endsWith('/start')).opts.body);
+  assert.deepEqual(payload,{profile_name:'fixture',end_date:helpers.yesterday(),save_path:'/fixture/output',order:'sources_first',include_detail:false});
+  assert.equal(get('startBtn').disabled,true);
+  assert.equal(get('runFields').disabled,true);
+  assert.equal(get('partialNotice').hidden,false);
+  assert.match(get('progressText').textContent,/1 of 4 directional queries processed/);
+  assert.match(get('progressText').textContent,/A <script> · Destination/);
+  assert.equal(get('outputList').children[0].children[0].children[0].href,'/api/app-sweep/artifact?name=out.csv&run_id=c1');
+  failPoll=true;await nextPoll(); assert.equal(get('connectionNotice').hidden,false);assert.equal(get('startBtn').disabled,true);
+  failPoll=false; window.dispatchEvent({type:'focus'});await nextPoll();
+  assert.equal(get('connectionNotice').hidden,true);
+  assert.ok(calls.some(x=>x.url.includes('run_id=c1&after=1')));
+  assert.equal(get('cancelBtn').disabled,false);
+  get('cancelBtn').dispatchEvent({type:'click'});await settle();
+  assert.deepEqual(JSON.parse(calls.find(x=>x.url.endsWith('/cancel')).opts.body),{run_id:'c1'});
+  assert.equal(get('statusLabel').textContent,'Sweep stopped');
+  assert.equal(get('outputList').children[0].children.length,1);
+  get('order').value='per_app';get('detail').checked=true;
+  get('runForm').dispatchEvent({type:'submit',preventDefault(){}});await settle();
+  const perApp=JSON.parse(calls.filter(x=>x.url.endsWith('/start')).at(-1).opts.body);
+  assert.equal(perApp.order,'per_app');assert.equal(perApp.include_detail,true);
+});

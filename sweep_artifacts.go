@@ -1,0 +1,559 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"illumio-traffic-tool-v2/illumio"
+)
+
+const sweepCoverageName = "sweep-coverage.json"
+const sweepOwnershipNote = "Directional views overlap; do not add them. Combined dependencies use the discovered source application's outbound view, or a discovered destination's inbound view when there is no discovered source application in the returned labels. Ambiguous ownership is excluded from the combined file, not from the directional views. Missing or capped source results are not replaced by overlapping destination results. Traffic with no queried application at either end is outside scope."
+
+type sweepFileSet struct {
+	CSV      string `json:"csv,omitempty"`
+	Coverage string `json:"coverage,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+type sweepDirectionRecord struct {
+	Application string `json:"application"`
+	LabelHref   string `json:"label_href"`
+	Direction   string `json:"direction"`
+	Status      string `json:"status"`
+	Rows        int64  `json:"retained_pce_rows"`
+	Ambiguous   int64  `json:"ownership_uncertain_rows,omitempty"`
+	sweepFileSet
+}
+
+type sweepArtifacts struct {
+	Dir        string
+	root       *os.Root
+	apps       []illumio.Label
+	byName     map[string]int
+	keys       []string
+	start, end time.Time
+	detail     bool
+	records    []sweepDirectionRecord
+	pending    map[*sweepOutput]bool
+}
+
+// Every user-selected output directory gets a new private child for each run.
+// No label text or URL from the PCE can select a filesystem path.
+func newSweepArtifacts(parentDir string, apps []illumio.Label, start, end time.Time, includeDetail bool, extraLabelKeys ...string) (*sweepArtifacts, error) {
+	if len(apps) == 0 || !end.After(start) {
+		return nil, fmt.Errorf("sweep requires applications and a nonempty date range")
+	}
+	parent, err := openExistingRoot(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	name := "app-dependencies-" + time.Now().UTC().Format("20060102T150405Z") + "-" + rand.Text()[:10]
+	if err = parent.Mkdir(name, 0700); err != nil {
+		return nil, err
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	a := &sweepArtifacts{Dir: filepath.Join(filepath.Clean(strings.TrimSpace(parentDir)), name), root: dir, apps: slices.Clone(apps), start: start.UTC(), end: end.UTC(), detail: includeDetail, byName: map[string]int{}, pending: map[*sweepOutput]bool{}}
+	seen := map[string]bool{}
+	for _, key := range append([]string{"role", "app", "env", "loc"}, extraLabelKeys...) {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key != "" && !seen[key] {
+			a.keys = append(a.keys, key)
+			seen[key] = true
+		}
+	}
+	sort.Strings(a.keys)
+	for _, app := range apps {
+		a.byName[app.Value]++
+		for _, d := range []string{"source", "destination"} {
+			a.records = append(a.records, sweepDirectionRecord{Application: app.Value, LabelHref: app.Href, Direction: d, Status: "not started"})
+		}
+	}
+	if err := a.writeRunManifest("in progress", "", false); err != nil {
+		a.Close()
+		return nil, err
+	}
+	return a, nil
+}
+
+func (a *sweepArtifacts) Close() {
+	for p := range a.pending {
+		p.discard()
+	}
+	_ = a.root.Close()
+}
+
+type sweepOutput struct {
+	a    *sweepArtifacts
+	name string
+	f    *os.File
+}
+
+func (a *sweepArtifacts) newOutput() (*sweepOutput, error) {
+	name := ".pending-" + rand.Text()
+	f, err := a.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	p := &sweepOutput{a: a, name: name, f: f}
+	a.pending[p] = true
+	return p, nil
+}
+func (p *sweepOutput) discard() {
+	if p.f != nil {
+		_ = p.f.Close()
+		p.f = nil
+	}
+	if _, ok := p.a.pending[p]; ok {
+		_ = p.a.root.Remove(p.name)
+		delete(p.a.pending, p)
+	}
+}
+
+// Publish only fully flushed, closed artifacts. Only the manifest created by
+// this run is replaceable; prior runs live in different directories.
+func (p *sweepOutput) publish(final string, replace bool) error {
+	if !replace {
+		if _, err := p.a.root.Lstat(final); err == nil {
+			return os.ErrExist
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := p.f.Sync(); err != nil {
+		return err
+	}
+	if err := p.f.Close(); err != nil {
+		return err
+	}
+	p.f = nil
+	if err := p.a.root.Rename(p.name, final); err != nil {
+		return err
+	}
+	delete(p.a.pending, p)
+	return nil
+}
+func (a *sweepArtifacts) writeJSON(name string, v any, replace bool) error {
+	p, err := a.newOutput()
+	if err != nil {
+		return err
+	}
+	defer p.discard()
+	enc := json.NewEncoder(p.f)
+	enc.SetIndent("", "  ")
+	if err = enc.Encode(v); err != nil {
+		return err
+	}
+	return p.publish(name, replace)
+}
+func (a *sweepArtifacts) writeRunManifest(status, combined string, replace bool) error {
+	return a.writeJSON(sweepCoverageName, struct {
+		Version    int                    `json:"version"`
+		Start      time.Time              `json:"start"`
+		End        time.Time              `json:"end_exclusive"`
+		Status     string                 `json:"status"`
+		Canonical  string                 `json:"combined_csv,omitempty"`
+		Ownership  string                 `json:"ownership"`
+		Directions []sweepDirectionRecord `json:"directions"`
+	}{1, a.start, a.end, status, combined, sweepOwnershipNote, a.records}, replace)
+}
+
+type sweepEndpoint struct{ Name, Class string }
+type sweepEdge struct {
+	Src, Dst                 sweepEndpoint
+	Proto, Port              int
+	Policy, Draft, Ownership string
+}
+type sweepCounts struct {
+	Rows, Flows int64
+	First, Last time.Time
+}
+
+type sweepDirectionWriter struct {
+	a                *sweepArtifacts
+	record           *sweepDirectionRecord
+	base             string
+	edges            map[sweepEdge]sweepCounts
+	complete, capped []ExtractionWindow
+	raw              *sweepOutput
+	csv              *csv.Writer
+	err              error
+}
+
+func (a *sweepArtifacts) beginDirection(index int, direction string) *sweepDirectionWriter {
+	w := &sweepDirectionWriter{a: a, edges: map[sweepEdge]sweepCounts{}}
+	if index < 0 || index >= len(a.apps) || (direction != "source" && direction != "destination") {
+		w.err = fmt.Errorf("invalid sweep direction")
+		return w
+	}
+	offset := 2 * index
+	if direction == "destination" {
+		offset++
+	}
+	rec := &a.records[offset]
+	if rec.Status != "not started" {
+		w.err = fmt.Errorf("sweep direction already started")
+		return w
+	}
+	rec.Status = "in progress"
+	w.record = rec
+	var slug strings.Builder
+	for _, c := range rec.Application {
+		if slug.Len() >= 36 {
+			break
+		}
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-':
+			slug.WriteRune(c)
+		default:
+			slug.WriteByte('_')
+		}
+	}
+	w.base = fmt.Sprintf("%06d-%s-%s", index+1, slug.String(), direction)
+	return w
+}
+
+func endpointForSweep(labels []illumio.FlowLabel, managed bool) (sweepEndpoint, []string) {
+	values := []string{}
+	for _, l := range labels {
+		if strings.EqualFold(l.Key, "app") && l.Value != "" && !slices.Contains(values, l.Value) {
+			values = append(values, l.Value)
+		}
+	}
+	sort.Strings(values)
+	switch len(values) {
+	case 0:
+		if managed {
+			return sweepEndpoint{"", "No application label"}, values
+		}
+		return sweepEndpoint{"", "External/unmanaged"}, values
+	case 1:
+		return sweepEndpoint{values[0], "Application label"}, values
+	default:
+		encoded, _ := json.Marshal(values)
+		return sweepEndpoint{string(encoded), "Multiple application labels"}, values
+	}
+}
+func (w *sweepDirectionWriter) edge(f illumio.TrafficFlow) sweepEdge {
+	s, sv := endpointForSweep(f.SrcLabels, endpointHasClassification(f, true))
+	d, dv := endpointForSweep(f.DstLabels, endpointHasClassification(f, false))
+	ownership := "other direction owns"
+	// Choose from the returned labels, NOT guesses from the current query.
+	// Consequently the same row cannot be owned by both projections.
+	if len(sv) > 1 || (len(sv) == 1 && w.a.byName[sv[0]] > 1) {
+		ownership = "uncertain"
+	} else if len(sv) == 1 && w.a.byName[sv[0]] == 1 {
+		if w.record.Direction == "source" {
+			if sv[0] == w.record.Application {
+				ownership = "owned"
+			} else {
+				ownership = "uncertain"
+			}
+		}
+	} else if len(dv) == 1 && w.a.byName[dv[0]] == 1 {
+		if w.record.Direction == "destination" {
+			if dv[0] == w.record.Application {
+				ownership = "owned"
+			} else {
+				ownership = "uncertain"
+			}
+		}
+	} else {
+		ownership = "uncertain"
+	}
+	// A missing or contradictory label on the scoped endpoint is useful in
+	// the view (the PCE matched the query), but cannot establish combined
+	// ownership. Surface this discrepancy instead of claiming a full estate.
+	if w.record.Direction == "source" && (len(sv) != 1 || sv[0] != w.record.Application) ||
+		w.record.Direction == "destination" && (len(dv) != 1 || dv[0] != w.record.Application) {
+		ownership = "uncertain"
+	}
+	if len(sv) == 0 && w.record.Direction == "source" {
+		s = sweepEndpoint{w.record.Application, "Query label (not returned)"}
+	}
+	if len(dv) == 0 && w.record.Direction == "destination" {
+		d = sweepEndpoint{w.record.Application, "Query label (not returned)"}
+	}
+	return sweepEdge{s, d, f.Proto, f.DstPort, f.PolicyDecision, f.DraftDecision, ownership}
+}
+
+func sweepTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+func sweepCells(fields []string) []string {
+	for i := range fields {
+		fields[i] = safeCSVCell(fields[i])
+	}
+	return fields
+}
+func (w *sweepDirectionWriter) startDetail() error {
+	if !w.a.detail || w.raw != nil {
+		return nil
+	}
+	p, err := w.a.newOutput()
+	if err != nil {
+		return err
+	}
+	w.raw = p
+	w.csv = csv.NewWriter(p.f)
+	header := []string{"First Detected", "Last Detected", "Source IP", "Destination IP", "FQDN", "Port", "Protocol", "Process Name", "Policy Decision", "Draft Policy Decision", "Traffic Scope", "Flows", "Source Workload Href", "Destination Workload Href", "Source Labels JSON", "Destination Labels JSON", "Window Start UTC", "Window End Exclusive UTC", "Extraction Status"}
+	for _, k := range w.a.keys {
+		header = append(header, "Src "+k, "Dst "+k)
+	}
+	return w.csv.Write(header)
+}
+func (w *sweepDirectionWriter) detailRow(win ExtractionWindow, f illumio.TrafficFlow) error {
+	src, err := json.Marshal(f.SrcLabels)
+	if err != nil {
+		return err
+	}
+	dst, err := json.Marshal(f.DstLabels)
+	if err != nil {
+		return err
+	}
+	quality := "complete"
+	if win.RetainedRows > 0 {
+		quality = "partial"
+	}
+	fields := []string{sweepTime(f.FirstDetected), sweepTime(f.LastDetected), f.SrcIP, f.DstIP, f.DstFQDN, strconv.Itoa(f.DstPort), strconv.Itoa(f.Proto), f.ProcessName, f.PolicyDecision, f.DraftDecision, trafficScopeAll, strconv.Itoa(f.NumConnections), f.SrcWorkloadHref, f.DstWorkloadHref, string(src), string(dst), sweepTime(win.Start), sweepTime(win.EndExclusive), quality}
+	for _, key := range w.a.keys {
+		fields = append(fields, uniqueJoinedLabelValues(f.SrcLabels, key), uniqueJoinedLabelValues(f.DstLabels, key))
+	}
+	return w.csv.Write(sweepCells(fields))
+}
+func (w *sweepDirectionWriter) commit(win ExtractionWindow, rows []illumio.TrafficFlow) error {
+	if w.err != nil {
+		return w.err
+	}
+	if err := w.startDetail(); err != nil {
+		w.err = err
+		return err
+	}
+	if win.RetainedRows > 0 {
+		w.capped = append(w.capped, win)
+	} else {
+		w.complete = append(w.complete, win)
+	}
+	for _, f := range rows {
+		if w.csv != nil {
+			if err := w.detailRow(win, f); err != nil {
+				w.err = err
+				return err
+			}
+		}
+		key := w.edge(f)
+		v := w.edges[key]
+		v.Rows++
+		v.Flows += int64(f.NumConnections)
+		if v.First.IsZero() || !f.FirstDetected.IsZero() && f.FirstDetected.Before(v.First) {
+			v.First = f.FirstDetected
+		}
+		if f.LastDetected.After(v.Last) {
+			v.Last = f.LastDetected
+		}
+		w.edges[key] = v
+		w.record.Rows++
+		if key.Ownership == "uncertain" {
+			w.record.Ambiguous++
+		}
+	}
+	if w.csv != nil {
+		w.csv.Flush()
+		w.err = w.csv.Error()
+	}
+	return w.err
+}
+
+var sweepEdgeHeader = []string{"Queried Application", "Queried Label Href", "Query Direction", "Source Application", "Source Classification", "Destination Application", "Destination Classification", "Protocol Number", "Destination Port", "Policy Decision", "Draft Policy Decision", "PCE Result Rows", "Flows", "First Detected UTC", "Last Detected UTC", "Direction Coverage", "Combined Ownership"}
+
+func (w *sweepDirectionWriter) edgeRow(e sweepEdge, v sweepCounts, status string) []string {
+	return sweepCells([]string{w.record.Application, w.record.LabelHref, w.record.Direction, e.Src.Name, e.Src.Class, e.Dst.Name, e.Dst.Class, strconv.Itoa(e.Proto), strconv.Itoa(e.Port), e.Policy, e.Draft, strconv.FormatInt(v.Rows, 10), strconv.FormatInt(v.Flows, 10), sweepTime(v.First), sweepTime(v.Last), status, e.Ownership})
+}
+
+func (w *sweepDirectionWriter) finish(missing []ExtractionWindow, interruption error) (files sweepFileSet, err error) {
+	if w.record == nil {
+		return files, w.err
+	}
+	defer func() {
+		if err != nil {
+			w.record.Status = "artifact error"
+		}
+	}()
+	if w.raw != nil {
+		defer w.raw.discard()
+	}
+	if w.err != nil {
+		return files, w.err
+	}
+	status := "complete"
+	warning := ""
+	if interruption != nil {
+		warning = interruption.Error()
+	}
+	cursor := w.a.start
+	sortExtractionWindows(w.complete)
+	sortExtractionWindows(w.capped)
+	sortExtractionWindows(missing)
+	for _, win := range w.complete {
+		if !win.Start.Equal(cursor) || !win.EndExclusive.After(cursor) {
+			break
+		}
+		cursor = win.EndExclusive
+	}
+	if len(missing) > 0 || len(w.capped) > 0 || warning != "" || !cursor.Equal(w.a.end) {
+		status = "partial"
+	}
+	stem := w.base
+	if status == "partial" {
+		stem += "_PARTIAL"
+	}
+	out, err := w.a.newOutput()
+	if err != nil {
+		return files, err
+	}
+	defer out.discard()
+	writer := csv.NewWriter(out.f)
+	if err = writer.Write(sweepEdgeHeader); err != nil {
+		return files, err
+	}
+	records := make([][]string, 0, len(w.edges))
+	for k, v := range w.edges {
+		records = append(records, w.edgeRow(k, v, status))
+	}
+	sort.Slice(records, func(i, j int) bool { return slices.Compare(records[i], records[j]) < 0 })
+	if err = writer.WriteAll(records); err != nil {
+		return files, err
+	}
+	files.CSV = stem + ".csv"
+	if err = out.publish(files.CSV, false); err != nil {
+		return files, err
+	}
+	if w.a.detail {
+		if err = w.startDetail(); err != nil {
+			return files, err
+		}
+		defer w.raw.discard()
+		w.csv.Flush()
+		if err = w.csv.Error(); err != nil {
+			return files, err
+		}
+		files.Detail = stem + ".traffic.csv"
+		if err = w.raw.publish(files.Detail, false); err != nil {
+			return files, err
+		}
+	}
+	files.Coverage = stem + ".coverage.json"
+	rec := *w.record
+	rec.Status = status
+	rec.sweepFileSet = files
+	err = w.a.writeJSON(files.Coverage, struct {
+		sweepDirectionRecord
+		RequestedStart time.Time          `json:"requested_start"`
+		RequestedEnd   time.Time          `json:"requested_end_exclusive"`
+		Complete       []ExtractionWindow `json:"complete_windows"`
+		Capped         []ExtractionWindow `json:"capped_windows"`
+		Missing        []ExtractionWindow `json:"missing_windows"`
+		Interruption   string             `json:"interruption,omitempty"`
+	}{rec, w.a.start, w.a.end, w.complete, w.capped, missing, warning}, false)
+	if err != nil {
+		return files, err
+	}
+	*w.record = rec
+	// Publish the manifest last, after every artifact it names is durable.
+	// Thus an unexpected restart still leaves a useful list of completed work.
+	if err = w.a.writeRunManifest("in progress", "", true); err != nil {
+		return files, err
+	}
+	return files, nil
+}
+
+// Compose from finished direction files one row at a time. No estate-wide
+// flow map is held, and the inbound and outbound observations are never summed.
+func (a *sweepArtifacts) finishRun() (string, error) {
+	status := "complete"
+	for _, rec := range a.records {
+		if rec.Status != "complete" || rec.Ambiguous > 0 {
+			status = "partial"
+			break
+		}
+	}
+	p, err := a.newOutput()
+	if err != nil {
+		return "", err
+	}
+	defer p.discard()
+	w := csv.NewWriter(p.f)
+	if err = w.Write(append(slices.Clone(sweepEdgeHeader), "Sweep Coverage")); err != nil {
+		return "", err
+	}
+	for _, rec := range a.records {
+		if rec.CSV == "" {
+			continue
+		}
+		err = func() error {
+			f, err := a.root.Open(rec.CSV)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			r := csv.NewReader(f)
+			header, err := r.Read()
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(header, sweepEdgeHeader) {
+				return fmt.Errorf("invalid sweep dependency header for %s", rec.CSV)
+			}
+			for {
+				row, err := r.Read()
+				if err == io.EOF {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if row[len(row)-1] == "owned" {
+					if err := w.Write(append(row, status)); err != nil {
+						return err
+					}
+				}
+			}
+		}()
+		if err != nil {
+			return "", err
+		}
+	}
+	w.Flush()
+	if err = w.Error(); err != nil {
+		return "", err
+	}
+	name := "dependencies.csv"
+	if status == "partial" {
+		name = "dependencies_PARTIAL.csv"
+	}
+	if err = p.publish(name, false); err != nil {
+		return "", err
+	}
+	if err = a.writeRunManifest(status, name, true); err != nil {
+		return "", err
+	}
+	return name, nil
+}

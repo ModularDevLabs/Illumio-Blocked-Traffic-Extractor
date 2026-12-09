@@ -6,9 +6,11 @@ Analytics dimensions are configurable from the PCE's discovered label types. The
 
 The local Automation workspace at `/automation` adds reusable report templates, persistent scheduled runs, run-to-run change detection, CSV/HTML/PDF artifact retention, and delivery through generic webhooks, Slack, Teams Workflows, email, shared folders, or host-key-pinned SFTP. The executive view can compose HTML and print/PDF reports from selected sections, export any executive section as a presentation-ready PNG, export an interactive self-contained HTML report, download chart SVG/PNG files, and export monthly trend data as CSV. Major sections can be collapsed throughout every workspace, with their state remembered per page.
 
-The [v1.6.0-rc.4 testing prerelease](https://github.com/ModularDevLabs/Illumio-Blocked-Traffic-Extractor/releases/tag/v1.6.0-rc.4) improves multi-day extractions, result downloads, and exact analytics without changing the query windows. It retains RC3's support for exclusions-only and open queries and does not replace stable v1.5.0. See the [release notes](RELEASE_NOTES_v1.6.0-rc.4.md) for details.
+The [v1.6.0-rc.5 testing prerelease](https://github.com/ModularDevLabs/Illumio-Blocked-Traffic-Extractor/releases/tag/v1.6.0-rc.5) adds **App Dependencies** to the standalone extractor. It includes RC4’s multi-day extraction improvements and does not replace stable v1.5.0. See the [release notes](RELEASE_NOTES_v1.6.0-rc.5.md).
 
 Heatmap filters and drilldowns, analytics pivot selections, executive chart settings and report drafts, and collapsed analysis sections are retained within the current browser tab while navigating or refreshing. Importing CSVs, explicitly loading a saved dataset, or completing a new extraction resets the analysis view; saving report settings or a failed import does not. These temporary view choices are separate from saved dataset metadata and theme preferences.
+
+The [application dependency sweep](USAGE.md#application-dependency-sweep-standalone) searches all traffic by application label, publishes each directional report as it finishes, and produces a combined dependency CSV without adding the source and destination views together. The regular extraction mode is unchanged.
 
 ## Security model
 

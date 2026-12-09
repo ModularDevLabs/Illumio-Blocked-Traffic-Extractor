@@ -140,3 +140,43 @@ func TestCooldownNeverShortensAndUnderstandsHTTPDates(t *testing.T) {
 		t.Errorf("zero hint=%s %v", delay, ok)
 	}
 }
+func TestTrafficAccessDenialIsTypedAtEveryStage(t *testing.T) {
+	for _, stage := range []string{"create", "poll", "download"} {
+		t.Run(stage, func(t *testing.T) {
+			client := NewClient("https://pce.example", "1", "fixture", "fixture")
+			const job = "/api/v2/orgs/1/traffic_flows/async_queries/denied"
+			creates, denials := 0, 0
+			client.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodPost:
+					creates++
+					if stage == "create" {
+						denials++
+						return testJobResponse(401, "", ""), nil
+					}
+					return testJobResponse(201, `{"href":"`+job+`"}`, ""), nil
+				case r.Method == http.MethodGet && r.URL.Path == job:
+					if stage == "poll" {
+						denials++
+						return testJobResponse(403, "", ""), nil
+					}
+					return testJobResponse(200, `{"status":"completed","matches_count":1,"flows_count":1}`, ""), nil
+				case r.Method == http.MethodGet && r.URL.Path == job+"/download":
+					denials++
+					return testJobResponse(403, "", ""), nil
+				case r.Method == http.MethodDelete:
+					return testJobResponse(204, "", ""), nil
+				default:
+					t.Fatalf("unexpected request %v %s", r.Method, r.URL.Path)
+					return nil, nil
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, err := client.FetchDayOfTraffic(ctx, AsyncQueryRequest{StartDate: "2026-01-01T00:00:00Z", EndDate: "2026-01-31T00:00:00Z"}, nil)
+			if !errors.Is(err, ErrTrafficAccessDenied) || creates != 1 || denials != 1 {
+				t.Fatal(stage, err, creates, denials)
+			}
+		})
+	}
+}

@@ -91,6 +91,9 @@ func (c *Client) awaitTrafficJob(ctx context.Context, path string, logFn func(st
 		}
 		c.trafficStats.polls.Add(1)
 		data, code, headers, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, nil)
+		if code == http.StatusUnauthorized || code == http.StatusForbidden {
+			return AsyncQueryStatus{}, fmt.Errorf("%w on status check (HTTP %d)", ErrTrafficAccessDenied, code)
+		}
 		now := time.Now()
 		state := ""
 		if err == nil && code == http.StatusOK {

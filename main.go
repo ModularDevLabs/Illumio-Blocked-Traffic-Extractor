@@ -132,6 +132,7 @@ type AppState struct {
 	FileName         string
 	Profiles         map[string]PCEProfile
 	CancelFunc       context.CancelFunc
+	SweepActive      bool // Shares the PCE extraction slot, not the current analysis.
 	LastSummary      []PortProtocolSummary
 	LastInsights     AnalyticsInsights
 	AnalysisRevision string
@@ -832,6 +833,8 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
+	sweeps := &appSweepManager{parent: appCtx}
+	sweeps.register(mux)
 	mux.HandleFunc("/assets/tailwind.css", func(w http.ResponseWriter, r *http.Request) {
 		serveEmbeddedAsset(w, r, "frontend/tailwind.css", "text/css; charset=utf-8")
 	})
@@ -959,6 +962,7 @@ func main() {
 		}
 	}
 	stop()
+	sweeps.wait()
 	if !automation.waitForStop(10 * time.Second) {
 		log.Printf("automation worker did not stop within the shutdown grace period")
 	}
@@ -2472,7 +2476,7 @@ func handleStart(w http.ResponseWriter, r *http.Request) {
 	resolved, ctx, err := beginExtraction(cfg)
 	if err != nil {
 		status := http.StatusBadRequest
-		if strings.Contains(err.Error(), "already running") {
+		if errors.Is(err, errExtractionBusy) {
 			status = http.StatusConflict
 		}
 		writeJSONError(w, status, err.Error())
@@ -2487,6 +2491,8 @@ func handleStart(w http.ResponseWriter, r *http.Request) {
 func beginExtraction(cfg Config) (Config, context.Context, error) {
 	return beginExtractionWithContext(context.Background(), cfg)
 }
+
+var errExtractionBusy = errors.New("an extraction is already running")
 
 func beginExtractionWithContext(parent context.Context, cfg Config) (Config, context.Context, error) {
 	if parent == nil {
@@ -2519,9 +2525,9 @@ func beginExtractionWithContext(parent context.Context, cfg Config) (Config, con
 	resolved.FileName = outputName
 
 	state.Mu.Lock()
-	if state.CancelFunc != nil {
+	if state.CancelFunc != nil || state.SweepActive {
 		state.Mu.Unlock()
-		return Config{}, nil, fmt.Errorf("an extraction is already running")
+		return Config{}, nil, errExtractionBusy
 	}
 	state.CompletedChunks = 0
 	state.WindowProgress = extractionWindowProgress{}

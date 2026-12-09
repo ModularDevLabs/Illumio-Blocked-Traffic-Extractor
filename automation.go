@@ -902,12 +902,40 @@ func (manager *AutomationManager) executeRun(parent context.Context, runID strin
 	}
 	manager.mu.Unlock()
 
+	var resolved Config
+	var runCtx context.Context
 	for {
+		if parent.Err() != nil {
+			return
+		}
 		state.Mu.Lock()
-		busy := state.CancelFunc != nil
+		busy := state.CancelFunc != nil || state.SweepActive
 		state.Mu.Unlock()
 		if !busy {
-			break
+			// A sweep can occupy the slot for days. Honor a queued cancellation
+			// and retry if a manual run wins the slot during this handoff.
+			manager.mu.Lock()
+			index = manager.runIndexLocked(runID)
+			if index < 0 || manager.data.Runs[index].Status != "queued" {
+				manager.mu.Unlock()
+				return
+			}
+			startedAt := time.Now().UTC()
+			var err error
+			resolved, runCtx, err = beginExtractionWithContext(parent, templateToConfig(template, runID, startedAt))
+			if err == nil {
+				manager.data.Runs[index].Status = "running"
+				manager.data.Runs[index].StartedAt = startedAt
+				_ = manager.saveLocked()
+			}
+			manager.mu.Unlock()
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, errExtractionBusy) {
+				manager.finishFailedRun(parent, runID, err)
+				return
+			}
 		}
 		select {
 		case <-parent.Done():
@@ -915,23 +943,6 @@ func (manager *AutomationManager) executeRun(parent context.Context, runID strin
 		case <-time.After(time.Second):
 		}
 	}
-
-	startedAt := time.Now().UTC()
-	cfg := templateToConfig(template, runID, startedAt)
-	resolved, runCtx, err := beginExtractionWithContext(parent, cfg)
-	if err != nil {
-		manager.finishFailedRun(parent, runID, err)
-		return
-	}
-
-	manager.mu.Lock()
-	index = manager.runIndexLocked(runID)
-	if index >= 0 {
-		manager.data.Runs[index].Status = "running"
-		manager.data.Runs[index].StartedAt = startedAt
-		_ = manager.saveLocked()
-	}
-	manager.mu.Unlock()
 
 	result := runExtraction(runCtx, resolved)
 	manager.finishExtractedRun(parent, runID, template, result)
