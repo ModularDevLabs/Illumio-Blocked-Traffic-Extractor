@@ -143,7 +143,7 @@ func TestSweepConcurrentTrafficExports(t *testing.T) {
 			}()
 			dir := t.TempDir()
 			request := func(slots int) string {
-				raw, _ := json.Marshal(map[string]any{"profile_name": "fixture", "end_date": "2025-01-30", "save_path": dir, "order": tc.order, "concurrency": slots, "include_detail": true})
+				raw, _ := json.Marshal(map[string]any{"profile_name": "fixture", "end_date": "2025-01-30", "save_path": dir, "order": tc.order, "concurrency": slots, "include_detail": true, "keep_directional_detail": true})
 				return string(raw)
 			}
 			if tc.slots == 1 {

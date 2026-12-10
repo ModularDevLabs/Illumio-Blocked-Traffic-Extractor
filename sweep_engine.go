@@ -94,9 +94,19 @@ func sweepRequest(app illumio.Label, direction string) (illumio.AsyncQueryReques
 // Cancellation or access denial emits the entire uncommitted tail as missing
 // before returning an error. A sink error stops immediately.
 func runSweepDirection(ctx context.Context, app illumio.Label, direction string, start, endExclusive time.Time, fetch trafficChunkFetcher, onWindow func(ExtractionWindow, []illumio.TrafficFlow) error, logFn func(string)) error {
+	return runFilteredSweepDirection(ctx, app, direction, start, endExclusive, sweepExclusions{}, fetch, onWindow, logFn)
+}
+
+func runFilteredSweepDirection(ctx context.Context, app illumio.Label, direction string, start, endExclusive time.Time, filters sweepExclusions, fetch trafficChunkFetcher, onWindow func(ExtractionWindow, []illumio.TrafficFlow) error, logFn func(string)) error {
 	req, err := sweepRequest(app, direction)
 	if err != nil {
 		return err
+	}
+	if len(filters.sources) > 0 {
+		req.Sources.Exclude = filters.sources
+	}
+	if len(filters.destinations) > 0 {
+		req.Destinations.Exclude = filters.destinations
 	}
 	start, endExclusive = start.UTC(), endExclusive.UTC()
 	if start.IsZero() || !endExclusive.After(start) || !start.Equal(start.Truncate(sweepMinWindow)) || !endExclusive.Equal(endExclusive.Truncate(sweepMinWindow)) {
@@ -120,6 +130,13 @@ func runSweepDirection(ctx context.Context, app illumio.Label, direction string,
 		}
 		cursor = w.EndExclusive
 		return nil
+	}
+	// An exact label cannot both be required and excluded on the same
+	// endpoint. Its scoped result is known empty without submitting a query.
+	// Do not infer this from a group name or from an exclusion on the peer.
+	if filters.excludesAnchor(app, direction) {
+		log("%s %s: explicitly excluded on the anchored endpoint; no PCE query required", app.Value, direction)
+		return emit(ExtractionWindow{Start: start, EndExclusive: endExclusive}, nil)
 	}
 	var visit func(time.Time, time.Time) error
 	visit = func(s, e time.Time) error {

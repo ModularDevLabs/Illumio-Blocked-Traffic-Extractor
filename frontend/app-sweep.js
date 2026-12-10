@@ -40,13 +40,207 @@ const SweepView = (() => {
         return names.length === 1 ? names[0] : '';
     }
     const concurrency = n => [1, 2, 3].includes(Number(n)) ? Number(n) : null;
-    return {yesterday, range, direction, artifactURL, mergeArtifacts, outputPage, preferredProfile, concurrency};
+    const kinds = new Map([['label','Label'], ['label_group','Label group'], ['ip_list','IP list']]);
+    const objectKey = item => JSON.stringify([item.kind, item.href]);
+    const objectTitle = item => (item.kind === 'label' ? 'Label (' + item.dimension + ')' : kinds.get(item.kind)) + ': ' + item.name;
+    const sameIdentity = (a, b) => a && b && a.kind === b.kind && a.href === b.href && a.name === b.name && (a.dimension || '') === (b.dimension || '');
+    function address(value) {
+        const parts = value.trim().split('/'), host = parts[0];
+        if (parts.length > 2 || !host) return false;
+        const v6 = host.includes(':');
+        if (parts.length === 2 && (!/^(0|[1-9]\d{0,2})$/.test(parts[1]) || Number(parts[1]) > (v6 ? 128 : 32))) return false;
+        if (!v6) return host.split('.').length === 4 && host.split('.').every(n => /^(0|[1-9]\d{0,2})$/.test(n) && Number(n) <= 255);
+        if (!/^[0-9a-f:.]+$/i.test(host)) return false; // neither zone IDs nor URL syntax
+        try { new URL('http://[' + host + ']/'); return true; } catch (_) { return false; }
+    }
+    function catalog(data) {
+        if (!data?.success || typeof data.catalog_id !== 'string' || !data.catalog_id || !Array.isArray(data.endpointObjects)) throw new Error('The extractor returned an incomplete policy object list.');
+        const byID = new Map(), byName = new Map(), titleCounts = new Map();
+        for (const obj of data.endpointObjects) {
+            if (!obj || !kinds.has(obj.kind) || typeof obj.name !== 'string' || !obj.name.trim() || typeof obj.href !== 'string' || !obj.href.trim() ||
+                (obj.kind === 'label' && (typeof obj.dimension !== 'string' || !obj.dimension.trim()))) throw new Error('The extractor returned an invalid policy object.');
+            const key = objectKey(obj), old = byID.get(key);
+            if (old && !sameIdentity(old, obj)) throw new Error('The PCE returned conflicting policy object identities.');
+            if (old) continue;
+            byID.set(key, obj);
+            const name = obj.name.trim().toLowerCase(), matches = byName.get(name) || [];
+            matches.push(obj); byName.set(name, matches);
+            const title = objectTitle(obj).toLowerCase();
+            titleCounts.set(title, (titleCounts.get(title) || 0) + 1);
+        }
+        const caption = obj => objectTitle(obj) + (titleCounts.get(objectTitle(obj).toLowerCase()) > 1 ? ' · ' + obj.href : '');
+        const choices = Array.from(byID.values(), obj => ({key:objectKey(obj), text:caption(obj)}))
+            .sort((a,b) => a.text.localeCompare(b.text)).map(o => ({...o, search:o.text.toLowerCase()}));
+        return {id:data.catalog_id, byID, byName, choices, caption};
+    }
+    function savedMatches(raw, objects) {
+        const norm = raw.trim().toLowerCase(), literal = objects.byName.get(norm) || [];
+        const cut = norm.indexOf(':');
+        if (cut < 0) return literal;
+        const type = norm.slice(0,cut).trim(), name = norm.slice(cut+1).trim();
+        const qualified = (objects.byName.get(name) || []).filter(o =>
+            (o.kind === 'label' && (type === 'label' || type === o.dimension.toLowerCase())) ||
+            (o.kind === 'label_group' && (type === 'group' || type === 'label_group')) || (o.kind === 'ip_list' && type === 'ip_list'));
+        // A colon may also occur in a literal object name. Never guess which was intended.
+        return [...new Set([...literal, ...qualified])];
+    }
+    return {yesterday, range, direction, artifactURL, mergeArtifacts, outputPage, preferredProfile, concurrency, address, catalog, objectTitle, objectKey, sameIdentity, savedMatches};
 })();
+
+// The regular extractor's profile-scoped discovery and cache, with exact object
+// identities instead of treating the user's search text as a policy selector.
+function makeSweepPicker($, onChange) {
+    let profile = '', scope = '', objects = null, loading = false, generation = 0, controller;
+    const axes = ['src', 'dst'], ids = {src:'excludeSrc', dst:'excludeDst'};
+    let picks = {src:[],dst:[]}, defaults = {}, edited = {};
+    const isObject = () => $('excludeMode').value !== 'address';
+    const current = item => item.object && objects?.id === item.catalogID && SweepView.sameIdentity(objects.byID.get(SweepView.objectKey(item.object)), item.object);
+    const ready = item => !!item.ip || !!current(item);
+    const hasDraft = () => !!($('objectSearch').value.trim() || $('objectChoice').value || $('addressDraft').value.trim());
+    const blocked = () => loading || hasDraft() || axes.some(axis => picks[axis].some(item => !ready(item)));
+    const setStatus = text => { $('catalogStatus').textContent = text; };
+    function chips() {
+        for (const axis of axes) {
+            const list = $(ids[axis]); list.replaceChildren();
+            if (!picks[axis].length) {
+                const empty = document.createElement('li'); empty.className = 'muted'; empty.textContent = 'None'; list.append(empty);
+            }
+            for (const item of picks[axis]) {
+                const chip = document.createElement('li'), title = document.createElement('span'), remove = document.createElement('button');
+                const text = item.ip || (item.object ? (current(item) ? objects.caption(item.object) : SweepView.objectTitle(item.object)) : item.raw);
+                const why = ready(item) ? '' : !objects ? 'not verified' : item.object ? 'changed or no longer available' :
+                    SweepView.savedMatches(item.raw,objects).length > 1 ? 'ambiguous saved name' : 'saved name not found';
+                chip.className = 'scope-chip' + (why ? ' unresolved' : '');
+                title.textContent = text + (why ? ' — ' + why : '');
+                remove.type = 'button'; remove.textContent = '×'; remove.setAttribute('aria-label','Remove ' + text + ' from excluded ' + (axis === 'src' ? 'sources' : 'destinations'));
+                remove.addEventListener('click', () => {
+                    edited[axis] = true; picks[axis] = picks[axis].filter(other => other !== item); chips(); onChange();
+                });
+                chip.append(title,remove); list.append(chip);
+            }
+        }
+        const unresolved = axes.some(axis => picks[axis].some(item => !ready(item)));
+        $('selectionIssue').hidden = !unresolved;
+        $('selectionIssue').textContent = !unresolved ? '' : objects ?
+            'Some exclusions cannot be verified. Remove the marked entries and choose their replacements before starting.' :
+            'Some exclusions need verification. Load policy objects, or remove those entries to run without them.';
+    }
+    function draft() {
+        const mode = isObject(), address = $('addressDraft').value.trim();
+        const valid = mode ? objects?.byID.has($('objectChoice').value) : SweepView.address(address);
+        for (const id of ['addSource','addDestination','addBoth']) $(id).disabled = !profile || loading || !valid;
+        $('clearPick').hidden = !hasDraft();
+        const matches = $('objectChoice').dataset.matches;
+        $('pickerHint').textContent = !mode && address && !valid ? 'Enter a valid IPv4 or IPv6 address or CIDR.' :
+            mode && $('objectSearch').value.trim() && matches === '0' ? 'No matching policy objects. Change or clear the search.' :
+            hasDraft() ? 'Add this exclusion to a side, or clear the entry before starting.' :
+            mode && Number(matches) > 100 ? 'Showing the first 100 matches; search to narrow the list.' : '';
+    }
+    function choices() {
+        const search = $('objectSearch').value.trim().toLowerCase(), select = $('objectChoice');
+        const matches = (objects?.choices || []).filter(o => o.search.includes(search));
+        select.replaceChildren(new Option('Choose a policy object', ''));
+        for (const item of matches.slice(0,100)) select.add(new Option(item.text, item.key));
+        select.value = ''; select.dataset.matches = String(matches.length);
+        select.disabled = !objects || !matches.length || loading; $('objectSearch').disabled = !objects || loading;
+        $('loadObjects').disabled = !profile || loading;
+        $('loadObjects').textContent = objects ? 'Refresh policy objects from PCE' : 'Load policy objects from PCE';
+        draft(); onChange();
+    }
+    function resetDraft() {
+        $('objectSearch').value = ''; $('addressDraft').value = ''; choices();
+    }
+    function reconcile() {
+        if (!objects) return;
+        for (const axis of axes) {
+            const seen = new Set();
+            picks[axis] = picks[axis].map(item => {
+                if (!item.raw) return item;
+                const matches = SweepView.savedMatches(item.raw,objects);
+                return matches.length === 1 ? {object:matches[0],catalogID:objects.id} : item;
+            }).filter(item => {
+                const key = JSON.stringify([item.ip, item.raw, item.catalogID, item.object && SweepView.objectKey(item.object)]);
+                return !seen.has(key) && seen.add(key);
+            });
+        }
+    }
+    async function discover(cached) {
+        controller?.abort();
+        const version = ++generation, name = profile;
+        objects = null; loading = !!name;
+        setStatus(name ? (cached ? 'Checking for previously loaded objects…' : 'Loading policy objects from the selected PCE…') : 'Choose a saved PCE profile first.');
+        chips(); choices();
+        if (!name) return;
+        controller = new AbortController();
+        const signal = controller.signal, active = controller;
+        const timeout = setTimeout(() => active.abort(), cached ? 15000 : 16 * 60 * 1000);
+        try {
+            const res = await fetch((cached ? '/api/discovery/cached' : '/api/discovery') + '?view=sweep', {
+                method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store', signal, body:JSON.stringify({profile_name:name})
+            });
+            if (version !== generation) return;
+            if (cached && res.status === 204) { setStatus('No policy objects loaded for this profile yet.'); return; }
+            const data = await res.json();
+            if (version !== generation) return;
+            if (!res.ok) throw new Error(data?.error || 'HTTP ' + res.status);
+            objects = SweepView.catalog(data); reconcile();
+            setStatus(objects.choices.length.toLocaleString() + ' endpoint objects ' + (cached ? 'restored from the extractor cache.' : 'loaded from the PCE.'));
+        } catch (err) {
+            if (version === generation) setStatus('Could not load policy objects: ' + (err.name === 'AbortError' ? 'request timed out.' : err.message) + ' Use Load policy objects to retry.');
+        } finally {
+            clearTimeout(timeout);
+            if (version === generation) { loading = false; chips(); choices(); }
+        }
+    }
+    function setProfile(name, data) {
+        const newScope = JSON.stringify([name,data.pce_url,data.org_id]), changed = scope !== newScope;
+        if (changed) { picks = {src:[],dst:[]}; edited = {}; defaults = {}; objects = null; $('objectSearch').value = ''; $('addressDraft').value = ''; }
+        profile = name; scope = newScope;
+        for (const axis of axes) {
+            const raw = data['exclude_' + axis] || '';
+            if (!edited[axis] && raw !== defaults[axis]) {
+                picks[axis] = raw.split(/[,\n]/).map(s=>s.trim()).filter(Boolean).map(value => SweepView.address(value) ? {ip:value} : {raw:value});
+            }
+            defaults[axis] = raw;
+        }
+        if (changed || !loading) discover(true);
+    }
+    $('loadObjects').addEventListener('click', () => { if (profile && !loading) discover(false); });
+    $('excludeMode').addEventListener('change', () => {
+        $('addressField').hidden = isObject(); $('objectSelectField').hidden = !isObject(); $('objectSearchField').hidden = !isObject(); resetDraft();
+    });
+    $('objectSearch').addEventListener('input',choices);
+    for (const [id,event] of [['objectChoice','change'],['addressDraft','input']]) $(id).addEventListener(event, () => { draft(); onChange(); });
+    $('clearPick').addEventListener('click', resetDraft);
+    for (const [id,targets] of [['addSource',['src']],['addDestination',['dst']],['addBoth',axes]]) {
+        $(id).addEventListener('click', () => {
+            if ($(id).disabled) return;
+            const obj = objects?.byID.get($('objectChoice').value), ip = $('addressDraft').value.trim();
+            if (isObject() ? !obj : !SweepView.address(ip)) return;
+            for (const axis of targets) {
+                edited[axis] = true;
+                if (!picks[axis].some(item => isObject() ? current(item) && SweepView.objectKey(item.object) === SweepView.objectKey(obj) : item.ip === ip))
+                    picks[axis].push(isObject() ? {object:obj,catalogID:objects.id} : {ip});
+            }
+            resetDraft(); chips(); onChange();
+        });
+    }
+    function payload() {
+        const out = {};
+        for (const axis of axes) {
+            out['exclude_'+axis] = picks[axis].filter(item=>item.ip).map(item=>item.ip).join(', ');
+            out['exclude_'+axis+'_objects'] = picks[axis].filter(current).map(item=>item.object);
+        }
+        if (out.exclude_src_objects.length || out.exclude_dst_objects.length) out.catalog_id = objects.id;
+        return out;
+    }
+    return {setProfile,blocked,payload};
+}
 
 (() => {
     if (typeof document === 'undefined') return;
     const $ = id => document.getElementById(id);
-    let profiles = {}, state = null, artifacts = [], page = 0, pending = false;
+    let profiles = {}, profileRequest = 0, state = null, artifacts = [], page = 0, pending = false;
     let timer, polling = false, epoch = 0, reachable = false;
     const statusNames = {idle:'No sweep running', discovering:'Discovering application labels', running:'Sweep in progress', cancelling:'Stopping sweep…', complete:'Sweep complete', partial:'Sweep finished with incomplete coverage', failed:'Sweep failed', cancelled:'Sweep stopped'};
     function show(id, text) {
@@ -69,9 +263,11 @@ const SweepView = (() => {
     function updateControls() {
         const active = !!state?.running || ['discovering','running','cancelling'].includes(state?.status);
         $('startBtn').disabled = pending || !reachable || active || !$('profile').value ||
-            !$('savePath').value.trim() || !SweepView.range($('endDate').value) || !SweepView.concurrency($('concurrency').value);
+            !$('savePath').value.trim() || !SweepView.range($('endDate').value) || !SweepView.concurrency($('concurrency').value) || picker.blocked();
         $('runFields').disabled = active || pending;
+        $('scopeFields').disabled = active || pending;
         $('detail').disabled = active || pending;
+        $('keepDirectionalDetail').disabled = active || pending || !$('detail').checked;
         $('cancelBtn').hidden = !active;
         $('cancelBtn').disabled = pending || !reachable || state?.status === 'cancelling';
     }
@@ -94,7 +290,8 @@ const SweepView = (() => {
             if (url) { link.href = url; link.download = ''; }
             const description = document.createElement('span');
             description.className = 'muted text-sm';
-            description.textContent = [item.app, item.kind === 'app_report' ? 'App report to share' : SweepView.direction(item.direction), item.coverage].filter(Boolean).join(' · ');
+            const purpose = item.kind === 'app_report' ? 'App report to share' : [item.kind === 'overlap_recovery' ? 'Internal overlap recovery' : '', SweepView.direction(item.direction)].filter(Boolean).join(' · ');
+            description.textContent = [item.app, purpose, item.coverage].filter(Boolean).join(' · ');
             li.append(link, description);
             nodes.appendChild(li);
         }
@@ -139,6 +336,9 @@ const SweepView = (() => {
         $('activity').textContent = hasRun ? [reply.profile_name, reply.start_date && reply.end_date ? reply.start_date + ' through ' + reply.end_date + ' UTC' : '',
             reply.order === 'per_app' ? 'Both directions per application' : reply.order === 'sources_first' ? 'All sources before destinations' : '',
             limit ? 'Concurrency limit: ' + limit : ''].filter(Boolean).join(' · ') : '';
+        $('runScope').textContent = hasRun ? ['Excluded sources: ' + (reply.exclude_src || 'none'), 'Excluded destinations: ' + (reply.exclude_dst || 'none'),
+            reply.excluded_apps ? reply.excluded_apps.toLocaleString() + ' apps omitted' : '', reply.excluded_directions ? reply.excluded_directions.toLocaleString() + ' directions skipped' : '',
+            reply.include_detail ? (reply.keep_directional_detail ? 'Keeping separate traffic CSVs' : 'Removing redundant traffic CSVs after each app report') : 'Summary CSVs only'].filter(Boolean).join(' · ') : '';
         const total = reply.apps_total || 0, done = reply.apps_done || 0;
         $('progressText').textContent = [(reply.directions_done || 0).toLocaleString() + ' of ' + (total * 2).toLocaleString() + ' directions processed',
             done.toLocaleString() + ' of ' + total.toLocaleString() + ' applications processed in both directions'].join(' · ');
@@ -150,6 +350,7 @@ const SweepView = (() => {
             (reply.capped_windows || 0).toLocaleString() + ' capped · ' + (reply.missing_windows || 0).toLocaleString() + ' missing';
         $('runMessage').textContent = reply.message || '';
         $('partialNotice').hidden = !(reply.capped_windows || reply.missing_windows || ['partial','failed','cancelled'].includes(reply.status));
+        show('cleanupNotice', reply.cleanup_warnings ? 'File cleanup warnings: ' + reply.cleanup_warnings + (reply.last_cleanup_warning ? ' · ' + reply.last_cleanup_warning : '') : '');
         $('outputFolder').textContent = reply.output_dir ? 'Output folder: ' + reply.output_dir : '';
         if (oldFiles !== artifacts || previousRun !== reply.run_id) renderFiles();
         updateControls();
@@ -201,22 +402,29 @@ const SweepView = (() => {
         });
     }
     document.querySelectorAll('[data-theme-option]').forEach(button => button.addEventListener('click', () => applyTheme(button.dataset.themeOption)));
+    const picker = makeSweepPicker($, updateControls);
     applyTheme(document.body.dataset.theme);
     $('endDate').max = SweepView.yesterday();
     $('endDate').value = $('endDate').max;
     $('endDate').addEventListener('input', updateRange);
     $('savePath').addEventListener('input', updateControls);
     $('concurrency').addEventListener('change', updateControls);
+    $('detail').addEventListener('change', updateControls);
     $('profile').addEventListener('change', () => {
-        const path = profiles[$('profile').value]?.save_path || '';
+        const name = $('profile').value;
+        const profile = Object.hasOwn(profiles, name) ? profiles[name] : {};
+        const path = profile.save_path || '';
         if (!$('savePath').value || $('savePath').value === $('savePath').dataset.suggested) $('savePath').value = path;
         $('savePath').dataset.suggested = path;
+        picker.setProfile(name,profile);
         updateControls();
     });
     $('runForm').addEventListener('submit', event => {
         event.preventDefault();
         if ($('startBtn').disabled) return;
-        action('start', {profile_name:$('profile').value, end_date:$('endDate').value, save_path:$('savePath').value.trim(), order:$('order').value, concurrency:SweepView.concurrency($('concurrency').value), include_detail:$('detail').checked});
+        action('start', {profile_name:$('profile').value, end_date:$('endDate').value, save_path:$('savePath').value.trim(), order:$('order').value,
+            concurrency:SweepView.concurrency($('concurrency').value), include_detail:$('detail').checked, keep_directional_detail:$('detail').checked && $('keepDirectionalDetail').checked,
+            ...picker.payload()});
     });
     $('cancelBtn').addEventListener('click', () => {
         if (!$('cancelBtn').disabled && window.confirm('Stop this sweep? Files already saved will stay in the output folder.')) action('cancel', {run_id:state.run_id});
@@ -233,8 +441,11 @@ const SweepView = (() => {
     });
     updateRange(); renderFiles();
     async function loadProfiles() {
+        const version = ++profileRequest;
         try {
-            profiles = await request('/api/profiles/get');
+            const list = await request('/api/profiles/get');
+            if (version !== profileRequest) return;
+            profiles = list;
             const names = Object.keys(profiles).sort((a,b) => a.localeCompare(b));
             const select = $('profile');
             let extractorProfile = '';
@@ -246,7 +457,7 @@ const SweepView = (() => {
             $('profileHelp').hidden = names.length > 0;
             select.dispatchEvent(new Event('change'));
         } catch (_) {
-            show('actionNotice', 'Could not load saved profiles. Check the local extractor and reload this page.');
+            if (version === profileRequest) show('actionNotice', 'Could not load saved profiles. Check the local extractor and reload this page.');
         }
     }
     loadProfiles();

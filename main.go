@@ -142,7 +142,10 @@ type AppState struct {
 	TrafficScope     string
 	DiscoveryCache   *DiscoveryData
 	DiscoveryKey     string
-	RunError         string
+	// Endpoint-only discovery must never masquerade as the full extractor inventory.
+	SweepDiscoveryCache *DiscoveryData
+	SweepDiscoveryKey   string
+	RunError            string
 }
 
 type PortProtocolSummary struct {
@@ -347,9 +350,14 @@ func discoveryCacheKey(cfg Config) string {
 }
 
 func fetchDiscoveryData(ctx context.Context, client *illumio.Client, logPrefix string) (DiscoveryData, error) {
+	return fetchDiscoveryCollections(ctx, client, logPrefix, false)
+}
+
+func fetchDiscoveryCollections(ctx context.Context, client *illumio.Client, logPrefix string, endpointsOnly bool) (DiscoveryData, error) {
 	type discoveryTask struct {
-		name  string
-		fetch func(context.Context) error
+		name              string
+		endpointExclusion bool
+		fetch             func(context.Context) error
 	}
 
 	var (
@@ -363,7 +371,7 @@ func fetchDiscoveryData(ctx context.Context, client *illumio.Client, logPrefix s
 	defer cancelFn()
 
 	tasks := []discoveryTask{
-		{name: "labels", fetch: func(ctx context.Context) error {
+		{name: "labels", endpointExclusion: true, fetch: func(ctx context.Context) error {
 			items, err := client.GetLabels(ctx)
 			if err == nil {
 				resultMu.Lock()
@@ -381,7 +389,7 @@ func fetchDiscoveryData(ctx context.Context, client *illumio.Client, logPrefix s
 			}
 			return err
 		}},
-		{name: "IP lists", fetch: func(ctx context.Context) error {
+		{name: "IP lists", endpointExclusion: true, fetch: func(ctx context.Context) error {
 			items, err := client.GetIPLists(ctx)
 			if err == nil {
 				resultMu.Lock()
@@ -390,7 +398,7 @@ func fetchDiscoveryData(ctx context.Context, client *illumio.Client, logPrefix s
 			}
 			return err
 		}},
-		{name: "label groups", fetch: func(ctx context.Context) error {
+		{name: "label groups", endpointExclusion: true, fetch: func(ctx context.Context) error {
 			items, err := client.GetLabelGroups(ctx)
 			if err == nil {
 				resultMu.Lock()
@@ -473,15 +481,20 @@ func fetchDiscoveryData(ctx context.Context, client *illumio.Client, logPrefix s
 					resultMu.Unlock()
 					addLog(fmt.Sprintf("%s loaded %d %s.", logPrefix, count, task.name))
 				}
-				state.Mu.Lock()
-				state.DiscoveryDone++
-				state.Mu.Unlock()
+				if !endpointsOnly {
+					state.Mu.Lock()
+					state.DiscoveryDone++
+					state.Mu.Unlock()
+				}
 			}
 		}()
 	}
 
 queueTasks:
 	for _, task := range tasks {
+		if endpointsOnly && !task.endpointExclusion {
+			continue
+		}
 		select {
 		case jobs <- task:
 		case <-ctx.Done():
@@ -493,6 +506,9 @@ queueTasks:
 
 	if firstErr != nil {
 		return DiscoveryData{}, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return DiscoveryData{}, err
 	}
 
 	return results, nil
@@ -996,6 +1012,10 @@ func handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) || !requireSameOrigin(w, r) {
 		return
 	}
+	if r.URL.Query().Get("view") == "sweep" {
+		handleSweepDiscoveryView(w, r, false)
+		return
+	}
 	var cfg Config
 	if err := decodeJSONBody(w, r, &cfg); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -1036,6 +1056,7 @@ func handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	state.Mu.Lock()
 	state.DiscoveryCache = &discoveryData
 	state.DiscoveryKey = discoveryCacheKey(cfg)
+	state.SweepDiscoveryCache, state.SweepDiscoveryKey = &discoveryData, state.DiscoveryKey
 	state.Mu.Unlock()
 	writeDiscoveryOptions(w, &discoveryData)
 }
@@ -1044,6 +1065,10 @@ func handleDiscovery(w http.ResponseWriter, r *http.Request) {
 // in-memory cache. Navigating back to Extractor must never start a PCE job.
 func handleCachedDiscovery(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) || !requireSameOrigin(w, r) {
+		return
+	}
+	if r.URL.Query().Get("view") == "sweep" {
+		handleSweepDiscoveryView(w, r, true)
 		return
 	}
 	var req struct {
@@ -3313,6 +3338,7 @@ func runExtraction(ctx context.Context, cfg Config) extractionResult {
 		state.Mu.Lock()
 		state.DiscoveryCache = &fetchedDiscovery
 		state.DiscoveryKey = cacheKey
+		state.SweepDiscoveryCache, state.SweepDiscoveryKey = &fetchedDiscovery, cacheKey
 		state.Mu.Unlock()
 	} else {
 		addLog("Extraction: using cached discovery objects from the last policy-object load.")

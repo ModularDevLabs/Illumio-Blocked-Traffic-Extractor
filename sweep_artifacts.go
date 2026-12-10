@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -29,32 +30,50 @@ type sweepFileSet struct {
 }
 
 type sweepDirectionRecord struct {
-	Application string `json:"application"`
-	LabelHref   string `json:"label_href"`
-	Direction   string `json:"direction"`
-	Status      string `json:"status"`
-	Rows        int64  `json:"retained_pce_rows"`
-	Ambiguous   int64  `json:"ownership_uncertain_rows,omitempty"`
+	// The app CSV plus any recovery CSV contains every stored observation.
+	DetailInAppReport string `json:"detail_in_app_report,omitempty"`
+	Recovery          string `json:"overlap_recovery_csv,omitempty"`
+	RecoveryRows      int64  `json:"overlap_recovery_rows,omitempty"`
+	ExcludedByFilter  bool   `json:"excluded_by_filter,omitempty"`
+	Application       string `json:"application"`
+	LabelHref         string `json:"label_href"`
+	Direction         string `json:"direction"`
+	Status            string `json:"status"`
+	Rows              int64  `json:"retained_pce_rows"`
+	Ambiguous         int64  `json:"ownership_uncertain_rows,omitempty"`
 	sweepFileSet
 }
 
+type sweepRunScope struct {
+	Source             string                `json:"exclude_src"`
+	Destination        string                `json:"exclude_dst"`
+	SourceObjects      []sweepEndpointObject `json:"exclude_src_objects,omitempty"`
+	DestinationObjects []sweepEndpointObject `json:"exclude_dst_objects,omitempty"`
+	OmittedApps        []string              `json:"apps_excluded_on_both_sides,omitempty"`
+}
+
 type sweepAppReportRecord struct {
-	Application       string `json:"application"`
-	LabelHref         string `json:"label_href"`
-	CSV               string `json:"csv"`
-	Coverage          string `json:"coverage"`
-	SourceStatus      string `json:"source_status"`
-	DestinationStatus string `json:"destination_status"`
+	Application       string    `json:"application"`
+	LabelHref         string    `json:"label_href"`
+	CSV               string    `json:"csv"`
+	Coverage          string    `json:"coverage"`
+	SourceStatus      string    `json:"source_status"`
+	DestinationStatus string    `json:"destination_status"`
+	CleanupWarning    string    `json:"cleanup_warning,omitempty"`
+	IncludedRows      *[2]int64 `json:"included_direction_rows,omitempty"`
 }
 
 type sweepArtifacts struct {
-	Dir        string
-	root       *os.Root
-	apps       []illumio.Label
-	byName     map[string]int
-	keys       []string
-	start, end time.Time
-	detail     bool
+	scope           *sweepRunScope
+	Dir             string
+	root            *os.Root
+	apps            []illumio.Label
+	byName          map[string]int
+	keys            []string
+	start, end      time.Time
+	detail          bool
+	cleanupDetail   bool                   // immutable after workers start; never set in offline conversion
+	publishedDetail map[string]os.FileInfo // run-owned file identities, under pendingMu
 	// Each worker owns its direction's unpublished rows and files. Only the
 	// progress records and the replacement of the shared manifest serialize.
 	manifestMu sync.Mutex
@@ -166,6 +185,10 @@ func (p *sweepOutput) publish(final string, replace bool) error {
 	if err := p.f.Sync(); err != nil {
 		return err
 	}
+	var info os.FileInfo
+	if p.a.cleanupDetail && !replace && (strings.HasSuffix(final, ".traffic.csv") || strings.HasSuffix(final, "-traffic.csv") || strings.HasSuffix(final, "-traffic_PARTIAL.csv")) {
+		info, _ = p.f.Stat() // optional cleanup metadata; failure must preserve originals
+	}
 	if err := p.f.Close(); err != nil {
 		return err
 	}
@@ -174,6 +197,23 @@ func (p *sweepOutput) publish(final string, replace bool) error {
 		return err
 	}
 	p.unregister()
+	if info != nil {
+		// Some filesystems only finalize the modification time on close.
+		// The post-rename stat must still identify the original open file.
+		current, err := p.a.root.Lstat(final)
+		if err != nil {
+			return nil // already published; cannot confirm ownership for cleanup
+		}
+		if !current.Mode().IsRegular() || !os.SameFile(current, info) {
+			return fmt.Errorf("artifact changed while publishing %s", final)
+		}
+		p.a.pendingMu.Lock()
+		if p.a.publishedDetail == nil {
+			p.a.publishedDetail = make(map[string]os.FileInfo)
+		}
+		p.a.publishedDetail[final] = current
+		p.a.pendingMu.Unlock()
+	}
 	return nil
 }
 func (a *sweepArtifacts) writeJSON(name string, v any, replace bool) error {
@@ -190,6 +230,14 @@ func (a *sweepArtifacts) writeJSON(name string, v any, replace bool) error {
 	return p.publish(name, replace)
 }
 func (a *sweepArtifacts) writeRunManifest(status, combined string, replace bool) error {
+	version := 1
+	for _, r := range a.records {
+		if r.DetailInAppReport != "" || r.Recovery != "" {
+			// Older converters must not mistake cleaned traffic for a summary-only sweep.
+			version = 2
+			break
+		}
+	}
 	var reports []sweepAppReportRecord
 	for _, report := range a.appReports {
 		if report.CSV != "" {
@@ -205,13 +253,14 @@ func (a *sweepArtifacts) writeRunManifest(status, combined string, replace bool)
 		Ownership  string                 `json:"ownership"`
 		Directions []sweepDirectionRecord `json:"directions"`
 		AppReports []sweepAppReportRecord `json:"app_reports,omitempty"`
-	}{1, a.start, a.end, status, combined, sweepOwnershipNote, a.records, reports}, replace)
+		Scope      *sweepRunScope         `json:"query_scope,omitempty"`
+	}{version, a.start, a.end, status, combined, sweepOwnershipNote, a.records, reports, a.scope}, replace)
 }
 
 // Called for an app immediately after its destination scan (the plan always
 // finishes its source first), or during salvage after all workers have joined.
 // Do not hold the manifest lock while copying potentially very large CSVs.
-func (a *sweepArtifacts) finishAppReport(i int) (sweepAppReportRecord, error) {
+func (a *sweepArtifacts) finishAppReport(i int, normalFinish bool) (sweepAppReportRecord, error) {
 	a.manifestMu.Lock()
 	existing := a.appReports[i]
 	src, dst := a.records[2*i], a.records[2*i+1]
@@ -219,7 +268,9 @@ func (a *sweepArtifacts) finishAppReport(i int) (sweepAppReportRecord, error) {
 	if existing.CSV != "" || (src.CSV == "" && dst.CSV == "") {
 		return sweepAppReportRecord{}, nil
 	}
-	name, err := a.writeAppReport(i, src, dst)
+	audit := sweepOverlapAudit{capture: a.cleanupDetail && a.detail && normalFinish && src.Detail != "" && dst.Detail != ""}
+	defer audit.discard()
+	name, err := a.mergeAppReport(a.root, i, src, dst, &audit)
 	if err != nil {
 		return sweepAppReportRecord{}, fmt.Errorf("creating shareable CSV for %s: %w", src.Application, err)
 	}
@@ -227,12 +278,130 @@ func (a *sweepArtifacts) finishAppReport(i int) (sweepAppReportRecord, error) {
 	if src.Status != "complete" || dst.Status != "complete" {
 		coverage = "partial"
 	}
-	record := sweepAppReportRecord{src.Application, src.LabelHref, name, coverage, src.Status, dst.Status}
+	record := sweepAppReportRecord{Application: src.Application, LabelHref: src.LabelHref, CSV: name, Coverage: coverage, SourceStatus: src.Status, DestinationStatus: dst.Status}
 	a.manifestMu.Lock()
 	defer a.manifestMu.Unlock()
 	a.appReports[i] = record
-	// The CSV is durable and can be downloaded even if updating the index fails.
-	return record, a.writeRunManifest("in progress", "", true)
+	if !audit.capture {
+		return record, a.writeRunManifest("in progress", "", true)
+	}
+	var warnings []string
+	inputs := [2]sweepDirectionRecord{src, dst}
+	var syncFiles = []string{name}
+	for side, rec := range inputs {
+		axis := [2]string{sweepSource, sweepDestination}[side]
+		stem := sweepAppStem(i, a.apps[i].Value) + "-" + axis
+		if rec.Status == "partial" {
+			stem += "_PARTIAL"
+		}
+		if (rec.Status != "complete" && rec.Status != "partial") || rec.LabelHref != a.apps[i].Href || rec.Direction != axis || rec.Detail != stem+".traffic.csv" || !a.ownsDetail(rec.Detail) || !a.ownsDetail(name) {
+			warnings = append(warnings, "Could not verify the current run's files; skipped cleanup for "+axis+".")
+			continue
+		}
+		if count := audit.suppressed[side]; count != 0 {
+			recovery := stem + ".overlap.traffic.csv"
+			if err := audit.sinks[side].finish(recovery, count); err != nil {
+				warnings = append(warnings, "Directional traffic retained: could not save "+recovery+": "+err.Error())
+				continue
+			}
+			// Even if a later unlink fails, keep the published recovery indexed.
+			inputs[side].Recovery, inputs[side].RecoveryRows = recovery, count
+			a.records[2*i+side] = inputs[side]
+			if !a.ownsDetail(recovery) {
+				warnings = append(warnings, "Directional traffic retained: could not verify "+recovery+".")
+				continue
+			}
+			syncFiles = append(syncFiles, recovery)
+		}
+		a.records[2*i+side].DetailInAppReport = name
+		a.records[2*i+side].Detail = ""
+	}
+	record.CleanupWarning = strings.Join(warnings, " ")
+	record.IncludedRows = &[2]int64{src.Rows - audit.suppressed[0], dst.Rows - audit.suppressed[1]}
+	a.appReports[i] = record
+	// Commit the recovery location before unlinking anything. A crash in
+	// between can leave an extra copy, never an index pointing at a missing one.
+	if err := a.writeRunManifest("in progress", "", true); err != nil {
+		a.records[2*i], a.records[2*i+1] = inputs[0], inputs[1]
+		return record, err
+	}
+	if a.records[2*i].DetailInAppReport == "" && a.records[2*i+1].DetailInAppReport == "" {
+		return record, nil
+	}
+	if err := a.syncHandoff(syncFiles); err != nil {
+		a.records[2*i], a.records[2*i+1] = inputs[0], inputs[1]
+		warnings = append(warnings, "Directional traffic retained: could not flush the published artifacts: "+err.Error())
+		record.CleanupWarning = strings.Join(warnings, " ")
+		a.appReports[i] = record
+		return record, a.writeRunManifest("in progress", "", true)
+	}
+	rewrite := false
+	for side, rec := range inputs {
+		slot := 2*i + side
+		if a.records[slot].DetailInAppReport == "" {
+			continue
+		}
+		if !a.ownsDetail(name) || !a.ownsDetail(rec.Detail) || (rec.Recovery != "" && !a.ownsDetail(rec.Recovery)) || a.root.Remove(rec.Detail) != nil {
+			warnings = append(warnings, "Unable to remove "+rec.Detail+"; no further cleanup attempted for this file.")
+			a.records[slot] = rec
+			rewrite = true
+		}
+	}
+	if rewrite {
+		record.CleanupWarning = strings.Join(warnings, " ")
+		a.appReports[i] = record
+		return record, a.writeRunManifest("in progress", "", true)
+	}
+	return record, nil
+}
+
+// Commit the published names as well as their already-synced contents before
+// removing originals. Windows does not allow FlushFileBuffers on directories;
+// flush both files through their final names on that platform.
+func (a *sweepArtifacts) syncHandoff(traffic []string) error {
+	names, flags := []string{"."}, os.O_RDONLY
+	if runtime.GOOS == "windows" {
+		names, flags = append(slices.Clone(traffic), sweepCoverageName), os.O_RDWR
+	}
+	for _, n := range names {
+		f, err := a.root.OpenFile(n, flags, 0)
+		if err != nil {
+			return err
+		}
+		syncErr := f.Sync()
+		if err := errors.Join(syncErr, f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Only consider known files published by this process inside this run. A
+// replaced file, link, modified original, or unrelated neighbor is not ours.
+func (a *sweepArtifacts) ownsDetail(name string) bool {
+	a.pendingMu.Lock()
+	info := a.publishedDetail[name]
+	a.pendingMu.Unlock()
+	now, err := a.root.Lstat(name)
+	return info != nil && err == nil && now.Mode().IsRegular() && now.Size() == info.Size() && now.ModTime().Equal(info.ModTime()) && os.SameFile(now, info)
+}
+
+func (a *sweepArtifacts) retainedDetails(i int) []sweepDirectionRecord {
+	a.manifestMu.Lock()
+	defer a.manifestMu.Unlock()
+	var out []sweepDirectionRecord
+	for _, rec := range a.records[2*i : 2*i+2] {
+		if rec.Detail != "" && (!a.cleanupDetail || a.ownsDetail(rec.Detail)) {
+			full := rec
+			full.Recovery, full.RecoveryRows = "", 0
+			out = append(out, full)
+		}
+		if rec.Recovery != "" && a.ownsDetail(rec.Recovery) {
+			rec.Detail = rec.Recovery
+			out = append(out, rec)
+		}
+	}
+	return out
 }
 
 type sweepEndpoint struct{ Name, Class string }
@@ -553,6 +722,10 @@ func (w *sweepDirectionWriter) finish(missing []ExtractionWindow, interruption e
 	rec := *w.record
 	rec.Status = status
 	rec.sweepFileSet = files
+	detailNote := ""
+	if w.a.cleanupDetail && files.Detail != "" {
+		detailNote = "The detail filename is the initial directional export. See sweep-coverage.json for its current location after the application report is published."
+	}
 	err = w.a.writeJSON(files.Coverage, struct {
 		sweepDirectionRecord
 		RequestedStart time.Time          `json:"requested_start"`
@@ -561,7 +734,8 @@ func (w *sweepDirectionWriter) finish(missing []ExtractionWindow, interruption e
 		Capped         []ExtractionWindow `json:"capped_windows"`
 		Missing        []ExtractionWindow `json:"missing_windows"`
 		Interruption   string             `json:"interruption,omitempty"`
-	}{rec, w.a.start, w.a.end, w.complete, w.capped, missing, warning}, false)
+		DetailNote     string             `json:"detail_location_note,omitempty"`
+	}{rec, w.a.start, w.a.end, w.complete, w.capped, missing, warning, detailNote}, false)
 	if err != nil {
 		return files, err
 	}

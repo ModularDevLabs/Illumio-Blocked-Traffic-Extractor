@@ -58,17 +58,22 @@ test('profile selection never silently picks a different PCE from multiple optio
   assert.equal(helpers.preferredProfile([],'',''), '');
 });
 
-test('sweep form defaults to three concurrent queries with detailed traffic exports enabled', () => {
+test('sweep form defaults to three concurrent queries, per-app order and one detailed owner CSV', () => {
   const limit = html.match(/<select id="concurrency"[^>]*>([\s\S]*?)<\/select>/)[1];
   assert.deepEqual(Array.from(limit.matchAll(/value="(\d)"/g), m => m[1]), ['1', '2', '3']);
   assert.match(limit, /value="3" selected/);
   assert.match(html, /<input[^>]*id="detail"[^>]*\bchecked\b/);
+  assert.match(html, /<option value="per_app" selected>/);
+  const keep = html.match(/<input[^>]*id="keepDirectionalDetail"[^>]*>/)[0];
+  assert.doesNotMatch(keep, /\bchecked\b/);
   for (const invalid of ['', 0, '4', '2.5', 'not-a-number']) assert.equal(helpers.concurrency(invalid), null);
 });
 
-test('controller handles concurrent active directions, progressive files, configurable payload and per-run cancellation', async () => {
-  const nodes = new Map(), calls = [];
-  class Node {
+const scanner = {kind:'label_group',name:'LG-SCANNERS',href:'/orgs/1/sec_policy/active/label_groups/3'};
+const ad = {kind:'label',dimension:'app',name:'A-ACTIVEDIRECTORY',href:'/orgs/1/labels/2'};
+const envelope = (entries,id='fixture-profile-key') => ({success:true,catalog_id:id,endpointObjects:entries});
+const settle = ()=>new Promise(resolve=>setImmediate(resolve));
+class Node {
     constructor(tag) {this.tag = tag; this.handlers = {}; this.dataset = {}; this.value = ''; this.children = []; this.checked=false; this.classList = {toggle(){}};}
     addEventListener(type, fn) {this.handlers[type] = fn;}
     dispatchEvent(event){return this.handlers[event.type]?.(event);}
@@ -78,14 +83,66 @@ test('controller handles concurrent active directions, progressive files, config
     replaceChildren(...children){this.children = children;}
     setAttribute(){}
     removeAttribute(){}
-  }
+}
+function fakeDOM() {
+  const nodes = new Map();
   const document = new Node('document');
   document.body = new Node('body'); document.body.dataset.theme='illumio-light';
   document.getElementById=id=>{if (!nodes.has(id)) nodes.set(id, new Node(id)); return nodes.get(id);};
   document.querySelectorAll=()=>[]; document.createElement=tag=>new Node(tag); document.createDocumentFragment=()=>new Node('fragment');
-  const get = document.getElementById, window = new Node('window');
+  return {document,get:document.getElementById,window:new Node('window')};
+}
+const Option = class {constructor(text,value){this.text=text;this.value=value;}};
+
+test('picker validates addresses independently, never treats typed policy text as an address', () => {
+  for (const value of ['192.0.2.1','192.0.2.1/0','2001:db8::','::1/128','::ffff:192.0.2.1/64']) assert.equal(helpers.address(value),true,value);
+  for (const value of ['255.255.255.256','LG-SCANNERS','10.0.0.1/33','2001:db8::/129','2001::db8::1','fe80::1%eth0','127.01.0.1','127.1','::1]/host']) assert.equal(helpers.address(value),false,value);
+});
+
+test('picker never applies a stale discovery response, silently skips a legacy exclusion, or guesses same-name objects', async () => {
+  const {document,get} = fakeDOM(), requests=[];
+  const fetch = (url,opts) => new Promise(resolve => requests.push({url,opts,resolve}));
+  const ctx = vm.createContext({URL,AbortController,fetch,Option,setTimeout,clearTimeout});
+  // Evaluate helpers without booting the full sweep controller.
+  vm.runInContext(code,ctx); ctx.document=document;
+  const picker = vm.runInContext('makeSweepPicker',ctx)(get,()=>{});
+  const fire = (id,type='click') => get(id).dispatchEvent({type});
+  const reply = (req,data,status=200) => req.resolve({ok:true,status,json:async()=>data});
+  const scoped = {exclude_src:'LG-SCANNERS',exclude_dst:'ambiguous, 192.0.2.0/24'};
+  picker.setProfile('one',scoped);picker.setProfile('two',scoped);
+  const [old, fresh] = requests;
+  assert.equal(old.opts.signal.aborted,true);
+  assert.deepEqual(JSON.parse(fresh.opts.body),{profile_name:'two'});
+  reply(fresh,null,204); await settle();
+  reply(old,envelope([scanner],'old')); await settle();
+  assert.equal(picker.blocked(),true); assert.match(get('catalogStatus').textContent,/No policy objects loaded/);
+  assert.match(get('excludeSrc').children[0].children[0].textContent,/not verified/);
+  const first = {kind:'label',dimension:'app',name:'ambiguous',href:'/labels/7'};
+  const second = {...first,href:'/labels/8'};
+  const punctuation = {kind:'ip_list',name:'servers, west: <hq>',href:'/ip_lists/1'};
+  fire('loadObjects'); assert.equal(requests.at(-1).url,'/api/discovery?view=sweep');
+  reply(requests.at(-1),envelope([scanner,first,second,punctuation]));await settle();
+  assert.match(get('excludeDst').children[0].children[0].textContent,/ambiguous saved name/);
+  assert(get('objectChoice').children.some(o=>o.text?.includes(first.href)));
+  get('excludeDst').children[0].children[1].dispatchEvent({type:'click'}); assert.equal(picker.blocked(),false);
+  get('objectSearch').value='west';fire('objectSearch','input');assert.equal(picker.blocked(),true);
+  get('objectChoice').value=helpers.objectKey(punctuation);fire('objectChoice','change');fire('addBoth');
+  assert.deepEqual(plain(picker.payload()),{exclude_src:'',exclude_dst:'192.0.2.0/24',exclude_src_objects:[scanner,punctuation],exclude_dst_objects:[punctuation],catalog_id:'fixture-profile-key'});
+  // Renamed/recreated objects and a new credential binding require reselection.
+  fire('loadObjects');reply(requests.at(-1),envelope([scanner,{...punctuation,name:'other'}]));await settle();
+  assert.equal(picker.blocked(),true);assert.match(get('selectionIssue').textContent,/cannot be verified/);
+  fire('loadObjects');reply(requests.at(-1),envelope([scanner,punctuation],'another-profile-key'));await settle();
+  assert.equal(picker.blocked(),true);assert.match(get('excludeSrc').children[0].children[0].textContent,/changed or no longer available/);
+  picker.setProfile('blank',{}); reply(requests.at(-1),null,204); await settle();
+  assert.equal(picker.blocked(),false);assert.deepEqual(plain(picker.payload()),{exclude_src:'',exclude_dst:'',exclude_src_objects:[],exclude_dst_objects:[]});
+  get('excludeMode').value='address';fire('excludeMode','change');get('addressDraft').value='10.2.3.4';fire('addressDraft','input');
+  assert.equal(picker.blocked(),true); fire('addDestination');assert.equal(picker.blocked(),false);assert.equal(picker.payload().exclude_dst,'10.2.3.4');
+});
+
+test('controller handles concurrent active directions, progressive files, configurable payload and per-run cancellation', async () => {
+  const {document,get,window}=fakeDOM(),calls=[];
   window.confirm = ()=>true;
-  get('order').value='sources_first';
+  get('order').value='per_app';
   get('fileView').value='app';
   get('concurrency').value='3';get('detail').checked=true;
   let timerID=0;
@@ -96,26 +153,25 @@ test('controller handles concurrent active directions, progressive files, config
     calls.push({url,opts});
     const route=new URL(url,'http://localhost:18443').pathname;
     const app='A <script>';
-    const artifacts=[{app,name:'out.csv',direction:'source',coverage:'partial',url:'/api/app-sweep/artifact?name=out.csv&run_id=c1'}];
+    const artifacts=[{app,name:'out.overlap.traffic.csv',kind:'overlap_recovery',direction:'source',coverage:'partial',url:'/api/app-sweep/artifact?name=out.overlap.traffic.csv&run_id=c1'}];
     let data;
-    if (route==='/api/profiles/get') data={other:{save_path:'/other/output'},fixture:{save_path:'/fixture/output'}};
+    if (route==='/api/profiles/get') data={other:{save_path:'/other/output'},fixture:{save_path:'/fixture/output',exclude_src:'LG-SCANNERS',exclude_dst:'A-ACTIVEDIRECTORY'}};
+    else if (route==='/api/discovery/cached') data=envelope([scanner,ad]);
     else if (route==='/api/app-sweep/status'){
       if (failPoll) throw new Error('temporarily unreachable');
       data={...status,artifacts:url.includes('after=1')?[]:status.artifacts};
     }
-    else if (route==='/api/app-sweep/start') data=status={status:'running',running:true,run_id:'c1',app,apps_done:0,apps_total:2,order:'sources_first',directions_done:1,
-      concurrency:JSON.parse(opts.body).concurrency,include_detail:JSON.parse(opts.body).include_detail,
-      current_app:'stale',active_queries:[{app,direction:'destination'},{app:'Books',direction:'source'}],capped_windows:1,artifacts,output_dir:'/fixture/output/sweep'};
+    else if (route==='/api/app-sweep/start') data=status={...JSON.parse(opts.body),status:'running',running:true,run_id:'c1',app,apps_done:0,apps_total:2,directions_done:1,
+      exclude_src:'group:LG-SCANNERS, app:A-ACTIVEDIRECTORY',exclude_dst:'',current_app:'stale',active_queries:[{app,direction:'destination'},{app:'Books',direction:'source'}],capped_windows:1,artifacts,output_dir:'/fixture/output/sweep'};
     else if (route==='/api/app-sweep/cancel') data=status={...status,status:'cancelled',running:false};
     else throw Error('unexpected route ' + url);
     return {ok:true,status:200,json:async()=>data};
   };
   const ctx = vm.createContext({document,window,fetch,location:{origin:'http://localhost:18443'}, URL,URLSearchParams,AbortController,
-    Option:class{constructor(text,value){this.text=text;this.value=value;}},Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},
+    Option,Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},
     sessionStorage:{getItem:key=>key==='itt.extractor.profile.v1'?'fixture':null},
     setTimeout:(fn,ms)=>{timers.set(++timerID,{fn,ms});return timerID;},clearTimeout:id=>timers.delete(id)});
   vm.runInContext(code, ctx);
-  const settle = ()=>new Promise(resolve=>setImmediate(resolve));
   const nextPoll=async () => {
     const timeout=Array.from(timers.entries()).find(([,v])=>v.ms===0 || v.ms===2000 || v.ms===5000);
     assert.ok(timeout,'missing scheduled poll');
@@ -125,25 +181,46 @@ test('controller handles concurrent active directions, progressive files, config
   assert.deepEqual(get('profile').children.map(x=>x.value),['','fixture','other']);
   assert.equal(get('startBtn').disabled,false);
   assert.equal(get('savePath').value,'/fixture/output');
+  assert.match(get('excludeSrc').children[0].children[0].textContent,/Label group: LG-SCANNERS/);
+  assert.match(get('excludeDst').children[0].children[0].textContent,/Label \(app\): A-ACTIVEDIRECTORY/);
+  get('profile').value='other';get('profile').dispatchEvent({type:'change'});
+  assert.equal(get('excludeSrc').children[0].textContent,'None');assert.equal(get('excludeDst').children[0].textContent,'None');
+  get('profile').value='fixture';get('profile').dispatchEvent({type:'change'});
+  await settle();
+  get('excludeDst').children[0].children[1].dispatchEvent({type:'click'});
+  get('objectSearch').value='misspelled AD';get('objectSearch').dispatchEvent({type:'input'});
+  assert.equal(get('startBtn').disabled,true);assert.equal(get('addSource').disabled,true);assert.match(get('pickerHint').textContent,/No matching policy/);
+  get('objectSearch').value='directory';get('objectSearch').dispatchEvent({type:'input'});
+  get('objectChoice').value=helpers.objectKey(ad);get('objectChoice').dispatchEvent({type:'change'});get('addSource').dispatchEvent({type:'click'});
+  window.dispatchEvent({type:'pageshow',persisted:true});await settle();
+  assert.equal(get('excludeSrc').children.length,2);
+  assert.equal(get('excludeDst').children[0].textContent,'None');
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});
   await settle();
   const payload=JSON.parse(calls.find(x=>x.url.endsWith('/start')).opts.body);
-  assert.deepEqual(payload,{profile_name:'fixture',end_date:helpers.yesterday(),save_path:'/fixture/output',order:'sources_first',concurrency:3,include_detail:true});
+  assert.deepEqual(payload,{profile_name:'fixture',end_date:helpers.yesterday(),save_path:'/fixture/output',order:'per_app',concurrency:3,include_detail:true,
+    keep_directional_detail:false,exclude_src:'',exclude_dst:'',exclude_src_objects:[scanner,ad],exclude_dst_objects:[],catalog_id:'fixture-profile-key'});
   assert.equal(get('startBtn').disabled,true);
   assert.equal(get('runFields').disabled,true);
+  assert.equal(get('scopeFields').disabled,true);
+  assert.equal(get('keepDirectionalDetail').disabled,true);
   assert.equal(get('partialNotice').hidden,false);
   assert.match(get('progressText').textContent,/1 of 4 directions processed/);
   assert.match(get('activity').textContent,/Concurrency limit: 3/);
+  assert.match(get('runScope').textContent,/Excluded sources: group:LG-SCANNERS, app:A-ACTIVEDIRECTORY · Excluded destinations: none/);
   assert.match(get('activeQueryCount').textContent,/2 of 3 slots/);
   assert.deepEqual(get('activeQueries').children.map(node=>node.textContent), ['A <script> · Destination (inbound)', 'Books · Source (outbound)']);
   assert.equal(get('outputList').children[0].children.length,0);
   assert.match(get('resultCount').textContent,/Select All files/);
   get('fileView').value='all'; get('fileView').dispatchEvent({type:'change'});
-  assert.equal(get('outputList').children[0].children[0].children[0].href,'/api/app-sweep/artifact?name=out.csv&run_id=c1');
+  assert.equal(get('outputList').children[0].children[0].children[0].href,'/api/app-sweep/artifact?name=out.overlap.traffic.csv&run_id=c1');
+  assert.match(get('outputList').children[0].children[0].children[1].textContent,/Internal overlap recovery · Source \(outbound\)/);
   failPoll=true;await nextPoll(); assert.equal(get('connectionNotice').hidden,false);assert.equal(get('startBtn').disabled,true);assert.equal(get('activeQueryStatus').hidden,true);
   status.active_queries=[];
+  status.cleanup_warnings=1;status.last_cleanup_warning='File in use';
   failPoll=false; window.dispatchEvent({type:'focus'});await nextPoll();
   assert.equal(get('connectionNotice').hidden,true);
+  assert.match(get('cleanupNotice').textContent,/File cleanup warnings: 1 · File in use/);
   assert.match(get('activeQueryCount').textContent,/0 of 3 slots/);assert.equal(get('activeQueries').children.length,0);
   assert.ok(calls.some(x=>x.url.includes('run_id=c1&after=1')));
   assert.equal(get('cancelBtn').disabled,false);
@@ -152,8 +229,14 @@ test('controller handles concurrent active directions, progressive files, config
   assert.equal(get('statusLabel').textContent,'Sweep stopped');
   assert.equal(get('activeQueryStatus').hidden,true);
   assert.equal(get('outputList').children[0].children.length,1);
-  get('order').value='per_app';get('detail').checked=false;get('concurrency').value='2';
+  get('order').value='sources_first';get('keepDirectionalDetail').checked=true;get('concurrency').value='2';
+  get('runForm').dispatchEvent({type:'submit',preventDefault(){}});await settle();
+  const original=JSON.parse(calls.filter(x=>x.url.endsWith('/start')).at(-1).opts.body);
+  assert.equal(original.keep_directional_detail,true);assert.equal(original.include_detail,true);assert.equal(original.order,'sources_first');
+  get('cancelBtn').dispatchEvent({type:'click'});await settle();
+  get('detail').checked=false;get('detail').dispatchEvent({type:'change'});
+  assert.equal(get('keepDirectionalDetail').disabled,true);
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});await settle();
   const perApp=JSON.parse(calls.filter(x=>x.url.endsWith('/start')).at(-1).opts.body);
-  assert.equal(perApp.order,'per_app');assert.equal(perApp.include_detail,false);assert.equal(perApp.concurrency,2);
+  assert.equal(perApp.keep_directional_detail,false);assert.equal(perApp.include_detail,false);assert.equal(perApp.concurrency,2);
 });

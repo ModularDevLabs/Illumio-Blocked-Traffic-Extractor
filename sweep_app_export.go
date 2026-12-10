@@ -74,6 +74,69 @@ func (a *sweepArtifacts) writeAppReport(index int, src, dst sweepDirectionRecord
 }
 
 func (a *sweepArtifacts) writeAppReportFrom(inputs *os.Root, index int, src, dst sweepDirectionRecord) (string, error) {
+	return a.mergeAppReport(inputs, index, src, dst, nil)
+}
+
+// Keep excluded internal observations separate from the canonical CSV: query
+// windows can differ, so similar endpoints do not prove identical observations.
+type sweepOverlapAudit struct {
+	capture    bool
+	suppressed [2]int64
+	sinks      [2]sweepOverlapSink
+}
+
+type sweepOverlapSink struct {
+	out     *sweepOutput
+	w       *csv.Writer
+	err     error
+	written int64
+}
+
+func (sink *sweepOverlapSink) add(a *sweepArtifacts, header, row []string) {
+	if sink.err != nil {
+		return
+	}
+	if sink.out == nil {
+		sink.out, sink.err = a.newOutput()
+		if sink.err != nil {
+			return
+		}
+		sink.w = csv.NewWriter(sink.out.f)
+		sink.err = sink.w.Write(header)
+	}
+	if sink.err == nil {
+		sink.err = sink.w.Write(row)
+	}
+	if sink.err == nil {
+		sink.written++
+	} else {
+		sink.out.discard()
+	}
+}
+
+func (sink *sweepOverlapSink) finish(file string, count int64) error {
+	if sink.err != nil {
+		return sink.err
+	}
+	if sink.out == nil || count != sink.written {
+		return fmt.Errorf("overlap capture count mismatch")
+	}
+	sink.w.Flush()
+	if err := sink.w.Error(); err != nil {
+		return err
+	}
+	return sink.out.publish(file, false)
+}
+
+func (audit *sweepOverlapAudit) discard() {
+	for _, sink := range audit.sinks {
+		if sink.out != nil {
+			sink.out.discard()
+		}
+	}
+}
+
+func (a *sweepArtifacts) mergeAppReport(inputs *os.Root, index int, src, dst sweepDirectionRecord, audit *sweepOverlapAudit) (string, error) {
 	if index < 0 || index >= len(a.apps) {
 		return "", fmt.Errorf("invalid application index %d", index)
 	}
@@ -219,6 +282,12 @@ func (a *sweepArtifacts) writeAppReportFrom(inputs *os.Root, index int, src, dst
 				direction, note := [2]string{"Outbound", "Inbound"}[side], ""
 				if matches[0] == sweepThisApp && matches[1] == sweepThisApp {
 					if skipInternal {
+						if audit != nil {
+							audit.suppressed[side] += count
+							if audit.capture {
+								audit.sinks[side].add(a, header, row)
+							}
+						}
 						continue
 					}
 					direction = "Internal"

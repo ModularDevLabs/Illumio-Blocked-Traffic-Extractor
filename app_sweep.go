@@ -22,12 +22,18 @@ import (
 )
 
 type appSweepRequest struct {
-	Profile     string `json:"profile_name"`
-	EndDate     string `json:"end_date"`
-	Folder      string `json:"save_path"`
-	Detail      bool   `json:"include_detail"`
-	Order       string `json:"order"`
-	Concurrency int    `json:"concurrency,omitempty"`
+	Profile               string                `json:"profile_name"`
+	EndDate               string                `json:"end_date"`
+	Folder                string                `json:"save_path"`
+	Detail                bool                  `json:"include_detail"`
+	Order                 string                `json:"order"`
+	Concurrency           int                   `json:"concurrency,omitempty"`
+	ExcludeSrc            string                `json:"exclude_src"`
+	ExcludeDst            string                `json:"exclude_dst"`
+	ExcludeSrcObjects     []sweepEndpointObject `json:"exclude_src_objects,omitempty"`
+	ExcludeDstObjects     []sweepEndpointObject `json:"exclude_dst_objects,omitempty"`
+	CatalogID             string                `json:"catalog_id,omitempty"`
+	KeepDirectionalDetail bool                  `json:"keep_directional_detail"`
 }
 
 const maxSweepConcurrency = 3
@@ -48,28 +54,35 @@ type sweepDownload struct {
 }
 
 type appSweepStatus struct {
-	Running        bool               `json:"running"`
-	Status         string             `json:"status"`
-	RunID          string             `json:"run_id"`
-	Profile        string             `json:"profile_name"`
-	StartDate      string             `json:"start_date"`
-	EndDate        string             `json:"end_date"`
-	App            string             `json:"current_app"`
-	Direction      string             `json:"current_direction"`
-	AppsTotal      int                `json:"apps_total"`
-	AppsDone       int                `json:"apps_done"`
-	DirectionsDone int                `json:"directions_done"`
-	Order          string             `json:"order"`
-	Concurrency    int                `json:"concurrency"`
-	Detail         bool               `json:"include_detail"`
-	ActiveQueries  []sweepActiveQuery `json:"active_queries"`
-	Complete       int                `json:"complete_windows"`
-	Capped         int                `json:"capped_windows"`
-	Missing        int                `json:"missing_windows"`
-	OutputDir      string             `json:"output_dir"`
-	Message        string             `json:"message"`
-	Artifacts      []sweepDownload    `json:"artifacts"`
-	ArtifactCount  int                `json:"artifact_count"`
+	Running               bool               `json:"running"`
+	Status                string             `json:"status"`
+	RunID                 string             `json:"run_id"`
+	Profile               string             `json:"profile_name"`
+	StartDate             string             `json:"start_date"`
+	EndDate               string             `json:"end_date"`
+	App                   string             `json:"current_app"`
+	Direction             string             `json:"current_direction"`
+	AppsTotal             int                `json:"apps_total"`
+	AppsDone              int                `json:"apps_done"`
+	DirectionsDone        int                `json:"directions_done"`
+	Order                 string             `json:"order"`
+	Concurrency           int                `json:"concurrency"`
+	Detail                bool               `json:"include_detail"`
+	ExcludeSrc            string             `json:"exclude_src"`
+	ExcludeDst            string             `json:"exclude_dst"`
+	KeepDirectionalDetail bool               `json:"keep_directional_detail"`
+	ExcludedApps          int                `json:"excluded_apps"`
+	ExcludedDirections    int                `json:"excluded_directions"`
+	CleanupWarnings       int                `json:"cleanup_warnings"`
+	LastCleanupWarning    string             `json:"last_cleanup_warning,omitempty"`
+	ActiveQueries         []sweepActiveQuery `json:"active_queries"`
+	Complete              int                `json:"complete_windows"`
+	Capped                int                `json:"capped_windows"`
+	Missing               int                `json:"missing_windows"`
+	OutputDir             string             `json:"output_dir"`
+	Message               string             `json:"message"`
+	Artifacts             []sweepDownload    `json:"artifacts"`
+	ArtifactCount         int                `json:"artifact_count"`
 }
 
 type appSweepManager struct {
@@ -174,6 +187,7 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Profile = strings.TrimSpace(req.Profile)
+	req.ExcludeSrc, req.ExcludeDst = strings.TrimSpace(req.ExcludeSrc), strings.TrimSpace(req.ExcludeDst)
 	if req.Concurrency < 1 || req.Concurrency > maxSweepConcurrency {
 		writeJSONError(w, 400, fmt.Sprintf("concurrency must be between 1 and %d", maxSweepConcurrency))
 		return
@@ -192,6 +206,10 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 	cfg, err := resolveConfigCredentials(Config{ProfileName: req.Profile, TrafficScope: trafficScopeAll})
 	if err != nil {
 		writeJSONError(w, 400, err.Error())
+		return
+	}
+	if err := validateSweepPicks(cfg, req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	start, end, err := sweepDates(req.EndDate, time.Now())
@@ -235,6 +253,9 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 	m.status.Order = req.Order
 	m.status.Concurrency = req.Concurrency
 	m.status.Detail = req.Detail
+	m.status.ExcludeSrc = describeSweepExclusions(req.ExcludeSrc, req.ExcludeSrcObjects)
+	m.status.ExcludeDst = describeSweepExclusions(req.ExcludeDst, req.ExcludeDstObjects)
+	m.status.KeepDirectionalDetail = req.KeepDirectionalDetail
 	result := m.status
 	m.mu.Unlock()
 	state.Mu.Unlock()
@@ -384,10 +405,12 @@ func (m *appSweepManager) download(w http.ResponseWriter, r *http.Request) {
 func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepRequest, start, end time.Time) (string, string) {
 	client := illumio.NewClient(cfg.PCEURL, cfg.OrgID, cfg.APIKey, cfg.APISecret)
 	var dims []string
+	var allLabels []illumio.Label
 	discoveryCtx, stopDiscovery := context.WithTimeout(ctx, 15*time.Minute)
 	apps, err := discoverSweepApps(discoveryCtx, func(c context.Context) ([]illumio.Label, error) {
 		labels, e := client.GetLabels(c)
 		if e == nil {
+			allLabels = labels
 			seen := map[string]bool{}
 			for _, l := range labels {
 				if !seen[l.Key] && l.Key != "" {
@@ -398,18 +421,48 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		}
 		return labels, e
 	})
+	var filters sweepExclusions
+	if err == nil {
+		filters, err = resolvePickedSweepExclusions(discoveryCtx, allLabels, req, client.GetLabelGroups, client.GetIPLists)
+	}
 	stopDiscovery()
 	if ctx.Err() != nil {
 		return "cancelled", "Cancelled before any application queries ran."
 	}
 	if err != nil {
-		return "failed", "Could not discover application labels: " + err.Error()
+		return "failed", "Sweep setup failed before any traffic queries ran: " + err.Error()
+	}
+	scope := sweepRunScope{
+		Source: describeSweepExclusions(req.ExcludeSrc, req.ExcludeSrcObjects), Destination: describeSweepExclusions(req.ExcludeDst, req.ExcludeDstObjects),
+		SourceObjects: req.ExcludeSrcObjects, DestinationObjects: req.ExcludeDstObjects,
+	}
+	apps = slices.DeleteFunc(apps, func(app illumio.Label) bool {
+		if filters.excludesAnchor(app, sweepSource) && filters.excludesAnchor(app, sweepDestination) {
+			scope.OmittedApps = append(scope.OmittedApps, app.Value)
+			return true
+		}
+		return false
+	})
+	m.update(func(s *appSweepStatus) { s.ExcludedApps = len(scope.OmittedApps) })
+	if len(apps) == 0 {
+		return "failed", "All discovered applications are excluded on both sides. No traffic queries were submitted."
 	}
 	a, err := newSweepArtifacts(req.Folder, apps, start, end, req.Detail, dims...)
 	if err != nil {
 		return "failed", "Could not create sweep output: " + err.Error()
 	}
 	defer a.Close()
+	a.cleanupDetail = !req.KeepDirectionalDetail && req.Detail
+	if scope.Source != "" || scope.Destination != "" {
+		a.scope = &scope
+		for i, app := range apps {
+			a.records[2*i].ExcludedByFilter = filters.excludesAnchor(app, sweepSource)
+			a.records[2*i+1].ExcludedByFilter = filters.excludesAnchor(app, sweepDestination)
+		}
+	}
+	if err := a.writeRunManifest("in progress", "", true); err != nil {
+		return "failed", "Could not record sweep settings: " + err.Error()
+	}
 	// Duplicate the pinned run directory; do not resolve a user-space path
 	// again after validation. Downloads can outlive the writer.
 	root, err := a.root.OpenRoot(".")
@@ -424,10 +477,23 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		m.status.Status = "running"
 	}
 	m.mu.Unlock()
-	publishApp := func(i int) error {
-		report, err := a.finishAppReport(i)
+	publishApp := func(i int, normalFinish bool) error {
+		report, err := a.finishAppReport(i, normalFinish)
 		if report.CSV != "" {
 			m.publish(report.CSV, report.Application, "both", report.Coverage, "app_report")
+		}
+		if report.CleanupWarning != "" {
+			log.Printf("App sweep cleanup: %s", report.CleanupWarning)
+			m.update(func(s *appSweepStatus) { s.CleanupWarnings++; s.LastCleanupWarning = report.CleanupWarning })
+		}
+		if a.cleanupDetail {
+			for _, rec := range a.retainedDetails(i) {
+				kind := ""
+				if rec.Recovery != "" && rec.Detail == rec.Recovery {
+					kind = "overlap_recovery"
+				}
+				m.publish(rec.Detail, rec.Application, rec.Direction, rec.Status, kind)
+			}
 		}
 		return err
 	}
@@ -439,7 +505,8 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		var gaps []ExtractionWindow
 		capped := false
 		var sinkErr error
-		visitErr := runSweepDirection(ctx, app, direction, start, end, client.FetchDayOfTraffic, func(window ExtractionWindow, rows []illumio.TrafficFlow) error {
+		excluded := filters.excludesAnchor(app, direction)
+		visitErr := runFilteredSweepDirection(ctx, app, direction, start, end, filters, client.FetchDayOfTraffic, func(window ExtractionWindow, rows []illumio.TrafficFlow) error {
 			if window.Reason != "" && window.RetainedRows == 0 {
 				gaps = append(gaps, window)
 				m.update(func(s *appSweepStatus) { s.Missing++ })
@@ -453,6 +520,8 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				if window.RetainedRows > 0 {
 					s.Capped++
 					capped = true
+				} else if excluded {
+					s.ExcludedDirections++
 				} else {
 					s.Complete++
 				}
@@ -478,11 +547,14 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		if e != nil {
 			return fmt.Errorf("saving %s (%s): %w", app.Value, direction, e)
 		}
-		for _, name := range []string{fs.CSV, fs.Coverage, fs.Detail} {
+		for _, name := range []string{fs.CSV, fs.Coverage} {
 			m.publish(name, app.Value, direction, coverage, "")
 		}
+		if !a.cleanupDetail {
+			m.publish(fs.Detail, app.Value, direction, coverage, "")
+		}
 		if direction == sweepDestination {
-			if err := publishApp(i); err != nil {
+			if err := publishApp(i, visitErr == nil && ctx.Err() == nil); err != nil {
 				return err
 			}
 		}
@@ -502,7 +574,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 	var salvageErr error
 	if runErr != nil {
 		for i := range apps {
-			if err := publishApp(i); err != nil && salvageErr == nil {
+			if err := publishApp(i, false); err != nil && salvageErr == nil {
 				salvageErr = err
 			}
 		}

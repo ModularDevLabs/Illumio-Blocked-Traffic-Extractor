@@ -48,17 +48,25 @@ type savedSweep struct {
 	End        time.Time              `json:"end_exclusive"`
 	Status     string                 `json:"status"`
 	Directions []sweepDirectionRecord `json:"directions"`
+	AppReports []sweepAppReportRecord `json:"app_reports"`
 }
 
 // Rebuild the table of discovered labels, including labels whose directions
 // never started. Name-based identity must use the full original inventory.
 func (m *savedSweep) configure(a *sweepArtifacts) error {
-	if m.Version != 1 || m.Start.IsZero() || !m.End.After(m.Start) ||
+	if (m.Version != 1 && m.Version != 2) || m.Start.IsZero() || !m.End.After(m.Start) ||
 		(m.Status != "in progress" && m.Status != "partial" && m.Status != "complete") ||
 		len(m.Directions) == 0 || len(m.Directions)%2 != 0 {
 		return errors.New("invalid or unsupported sweep manifest")
 	}
 	seen := map[string]bool{}
+	owners := make(map[string]sweepAppReportRecord, len(m.AppReports))
+	for _, report := range m.AppReports {
+		if _, duplicate := owners[report.LabelHref]; duplicate {
+			return errors.New("duplicate application report in manifest")
+		}
+		owners[report.LabelHref] = report
+	}
 	published := 0
 	for i, rec := range m.Directions {
 		index := i / 2
@@ -74,6 +82,7 @@ func (m *savedSweep) configure(a *sweepArtifacts) error {
 			seen[rec.LabelHref] = true
 			a.byName[rec.Application]++
 			a.apps = append(a.apps, illumio.Label{Key: "app", Value: rec.Application, Href: rec.LabelHref})
+			a.appReports = append(a.appReports, owners[rec.LabelHref])
 		} else if rec.Application != a.apps[index].Value || rec.LabelHref != a.apps[index].Href {
 			return fmt.Errorf("unpaired directions at manifest entry %d", i+1)
 		}
@@ -84,7 +93,7 @@ func (m *savedSweep) configure(a *sweepArtifacts) error {
 			stem += "_PARTIAL"
 		case "complete":
 		case "not started", "in progress", "artifact error":
-			if rec.sweepFileSet != (sweepFileSet{}) {
+			if rec.sweepFileSet != (sweepFileSet{}) || rec.DetailInAppReport != "" || rec.Recovery != "" || rec.RecoveryRows != 0 {
 				return fmt.Errorf("unfinalized direction claims published files at manifest entry %d", i+1)
 			}
 			continue
@@ -94,9 +103,32 @@ func (m *savedSweep) configure(a *sweepArtifacts) error {
 		if rec.CSV != stem+".csv" || rec.Coverage != stem+".coverage.json" || (rec.Detail != "" && rec.Detail != stem+".traffic.csv") {
 			return fmt.Errorf("unexpected filename at manifest entry %d", i+1)
 		}
+		if rec.RecoveryRows < 0 || rec.RecoveryRows > rec.Rows || (rec.Recovery == "") != (rec.RecoveryRows == 0) ||
+			(rec.Recovery != "" && rec.Recovery != stem+".overlap.traffic.csv") {
+			return fmt.Errorf("invalid overlap recovery at manifest entry %d", i+1)
+		}
+		if rec.DetailInAppReport != "" || rec.Recovery != "" {
+			src, dst := m.Directions[2*index], m.Directions[2*index+1]
+			name := sweepAppStem(index, rec.Application) + "-traffic"
+			coverage := "complete"
+			if src.Status != "complete" || dst.Status != "complete" {
+				coverage = "partial"
+				name += "_PARTIAL"
+			}
+			report := owners[rec.LabelHref]
+			if m.Version != 2 || ((rec.Detail != "") == (rec.DetailInAppReport != "")) ||
+				(rec.DetailInAppReport != "" && rec.DetailInAppReport != name+".csv") || report.CSV != name+".csv" ||
+				report.Application != rec.Application || report.SourceStatus != src.Status || report.DestinationStatus != dst.Status || report.Coverage != coverage ||
+				report.IncludedRows == nil || report.IncludedRows[i%2] != rec.Rows-rec.RecoveryRows ||
+				report.IncludedRows[0] < 0 || report.IncludedRows[0] > src.Rows || report.IncludedRows[1] < 0 || report.IncludedRows[1] > dst.Rows ||
+				src.CSV == "" || dst.CSV == "" {
+				return fmt.Errorf("invalid application traffic replacement at manifest entry %d", i+1)
+			}
+		}
+		hasDetail := rec.Detail != "" || rec.DetailInAppReport != ""
 		if published == 0 {
-			a.detail = rec.Detail != ""
-		} else if a.detail != (rec.Detail != "") {
+			a.detail = hasDetail
+		} else if a.detail != hasDetail {
 			return errors.New("inconsistent traffic-detail setting across published directions")
 		}
 		published++
@@ -145,29 +177,86 @@ func (a *sweepArtifacts) inspectSavedInputs(root *os.Root, records []sweepDirect
 		if !a.detail {
 			continue
 		}
-		header, err := readSweepCSVHeader(root, rec.Detail)
+		file := rec.Detail
+		if rec.DetailInAppReport != "" {
+			file = rec.DetailInAppReport
+		}
+		header, err := readSweepCSVHeader(root, file)
 		if err != nil {
 			return err
+		}
+		if rec.DetailInAppReport != "" {
+			if len(header) < len(sweepAppColumns) || !slices.Equal(header[:len(sweepAppColumns)], sweepAppColumns) {
+				return fmt.Errorf("unexpected application report columns in %s", file)
+			}
+			header = header[len(sweepAppColumns):]
 		}
 		if len(a.keys) == 0 {
 			fixed := a.detailHeader()
 			if len(header) < len(fixed) || !slices.Equal(fixed, header[:len(fixed)]) || (len(header)-len(fixed))%2 != 0 {
-				return fmt.Errorf("unsupported traffic schema in %s", rec.Detail)
+				return fmt.Errorf("unsupported traffic schema in %s", file)
 			}
 			for j := len(fixed); j < len(header); j += 2 {
 				key, ok := strings.CutPrefix(header[j], "Src ")
 				if !ok || key == "" || header[j+1] != "Dst "+key || (len(a.keys) > 0 && key <= a.keys[len(a.keys)-1]) {
-					return fmt.Errorf("invalid traffic label columns in %s", rec.Detail)
+					return fmt.Errorf("invalid traffic label columns in %s", file)
 				}
 				a.keys = append(a.keys, key)
 			}
 			if !slices.Contains(a.keys, "app") {
-				return fmt.Errorf("missing application label columns in %s", rec.Detail)
+				return fmt.Errorf("missing application label columns in %s", file)
 			}
 		}
 		if !slices.Equal(header, a.detailHeader()) {
-			return fmt.Errorf("inconsistent traffic columns in %s", rec.Detail)
+			return fmt.Errorf("inconsistent traffic columns in %s", file)
 		}
+		if rec.Recovery != "" {
+			if err := a.inspectRecovery(root, rec); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (a *sweepArtifacts) inspectRecovery(root *os.Root, rec sweepDirectionRecord) error {
+	f, err := openSweepInput(root, rec.Recovery)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	r := csv.NewReader(f)
+	r.ReuseRecord = true
+	h, err := r.Read()
+	schema := a.detailHeader()
+	if err != nil || !slices.Equal(h, schema) {
+		return fmt.Errorf("unexpected recovery columns in %s", rec.Recovery)
+	}
+	cols := [2]int{slices.Index(schema, "Source Labels JSON"), slices.Index(schema, "Destination Labels JSON")}
+	app := illumio.Label{Key: "app", Value: rec.Application, Href: rec.LabelHref}
+	matchers := [2]func(string) (sweepAppMatch, error){sweepDetailMatcher(app, a.byName[app.Value] == 1), sweepDetailMatcher(app, a.byName[app.Value] == 1)}
+	var n int64
+	for {
+		row, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		n++
+		if n > rec.RecoveryRows {
+			return fmt.Errorf("unexpected overlap traffic in %s", rec.Recovery)
+		}
+		for i, col := range cols {
+			match, err := matchers[i](row[col])
+			if err != nil || match != sweepThisApp {
+				return fmt.Errorf("non-internal observation in %s", rec.Recovery)
+			}
+		}
+	}
+	if n != rec.RecoveryRows {
+		return fmt.Errorf("missing overlap traffic in %s", rec.Recovery)
 	}
 	return nil
 }
@@ -212,7 +301,16 @@ func convertSweepFolder(dir string) (outputDir string, reportCount int, err erro
 	defer a.Close()
 	outputDir = filepath.Join(root.Name(), name)
 	for i := range a.apps {
-		report, err := a.writeAppReportFrom(root, i, manifest.Directions[i*2], manifest.Directions[i*2+1])
+		src, dst := manifest.Directions[2*i], manifest.Directions[2*i+1]
+		report := src.DetailInAppReport
+		if report == "" {
+			report = dst.DetailInAppReport
+		}
+		if report != "" {
+			err = a.copySavedAppTraffic(root, report, src, dst, *a.appReports[i].IncludedRows)
+		} else {
+			report, err = a.writeAppReportFrom(root, i, src, dst)
+		}
 		if err != nil {
 			return outputDir, reportCount, fmt.Errorf("convert application %d: %w", i+1, err)
 		}
@@ -221,4 +319,70 @@ func convertSweepFolder(dir string) (outputDir string, reportCount int, err erro
 		}
 	}
 	return outputDir, reportCount, nil
+}
+
+// The owner's CSV is now the authoritative traffic artifact. Never rebuild
+// it from the remaining summaries. Check provenance, schema, and that every
+// superseded directional row is present; process one row at a time.
+func (a *sweepArtifacts) copySavedAppTraffic(root *os.Root, name string, src, dst sweepDirectionRecord, expected [2]int64) error {
+	f, err := openSweepInput(root, name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	r := csv.NewReader(f)
+	r.ReuseRecord = true
+	h, err := r.Read()
+	if err != nil || !slices.Equal(h, append(slices.Clone(sweepAppColumns), a.detailHeader()...)) {
+		return fmt.Errorf("invalid traffic report header in %s", name)
+	}
+	p, err := a.newOutput()
+	if err != nil {
+		return err
+	}
+	defer p.discard()
+	w := csv.NewWriter(p.f)
+	if err := w.Write(h); err != nil {
+		return err
+	}
+	counts := [2]int64{}
+	recs := [2]sweepDirectionRecord{src, dst}
+	coverage := "complete"
+	if src.Status != "complete" || dst.Status != "complete" {
+		coverage = "partial"
+	}
+	for {
+		row, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		side := 0
+		switch row[3] {
+		case "Source":
+		case "Destination":
+			side = 1
+		default:
+			return fmt.Errorf("invalid observation side in %s", name)
+		}
+		counts[side]++
+		if row[0] != safeCSVCell(src.Application) || row[4] != coverage || row[6] != src.Status || row[7] != dst.Status || counts[side] > recs[side].Rows {
+			return fmt.Errorf("traffic in %s does not match its application or coverage", name)
+		}
+		if err := w.Write(sweepCells(row)); err != nil {
+			return err
+		}
+	}
+	for side, rec := range recs {
+		if counts[side] != expected[side] {
+			return fmt.Errorf("traffic in %s does not contain all retained %s rows", name, rec.Direction)
+		}
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return err
+	}
+	return p.publish(name, false)
 }

@@ -167,7 +167,7 @@ func TestSweepHTTPAndProgressiveExports(t *testing.T) {
 				}
 			}()
 			folder := t.TempDir()
-			raw, _ := json.Marshal(appSweepRequest{Profile: "fixture", Folder: folder, EndDate: "2025-01-30", Order: tc.order, Detail: true})
+			raw, _ := json.Marshal(appSweepRequest{Profile: "fixture", Folder: folder, EndDate: "2025-01-30", Order: tc.order, Detail: true, KeepDirectionalDetail: true})
 			w := callSweepAPI(mux, "POST", "/api/app-sweep/start", string(raw))
 			if w.Code != 202 {
 				t.Fatal(w.Code, w.Body.String())
