@@ -242,6 +242,8 @@ function makeSweepPicker($, onChange) {
     const $ = id => document.getElementById(id);
     let profiles = {}, profileRequest = 0, state = null, artifacts = [], page = 0, pending = false;
     let timer, polling = false, epoch = 0, reachable = false;
+    let preview = null, previewRequest = null, previewGeneration = 0;
+    const resuming = () => $('sweepMode').value === 'resume';
     const statusNames = {idle:'No sweep running', discovering:'Discovering application labels', running:'Sweep in progress', cancelling:'Stopping sweep…', complete:'Sweep complete', partial:'Sweep finished with incomplete coverage', failed:'Sweep failed', cancelled:'Sweep stopped'};
     function show(id, text) {
         const node = $(id);
@@ -260,14 +262,69 @@ function makeSweepPicker($, onChange) {
             return data;
         } finally { clearTimeout(timeout); }
     }
+    function forgetPreview() {
+        ++previewGeneration; previewRequest?.abort(); previewRequest = null;
+        preview = null; $('confirmLegacy').checked = false;
+        $('resumePreview').hidden = true; $('legacyConfirmation').hidden = true;
+        show('previewStatus', ''); show('resumeWarnings', '');
+    }
+    function reviewed() {
+        return preview && preview.profile === $('profile').value && preview.folder === $('resumeFrom').value.trim() &&
+            (!preview.legacy || $('confirmLegacy').checked);
+    }
+    async function previewSavedSweep() {
+        if ($('previewResume').disabled || !resuming()) return;
+        forgetPreview();
+        const version = previewGeneration, profile = $('profile').value, folder = $('resumeFrom').value.trim();
+        const controller = new AbortController(); previewRequest = controller; updateControls();
+        const timeout = setTimeout(() => controller.abort(), 15 * 60 * 1000);
+        show('actionNotice', ''); show('previewStatus', 'Checking the saved sweep…');
+        try {
+            const res = await fetch('/api/app-sweep/resume/preview', {method:'POST', headers:{'Content-Type':'application/json'},
+                cache:'no-store', signal:controller.signal, body:JSON.stringify({profile_name:profile, resume_from:folder})});
+            const data = await res.json().catch(() => null);
+            if (version !== previewGeneration) return;
+            if (!res.ok) throw new Error(data?.error || 'The local extractor returned HTTP ' + res.status + '.');
+            const count = x => Number.isSafeInteger(x) && x >= 0;
+            if (!data || typeof data.resume_token !== 'string' || !data.resume_token ||
+                typeof data.legacy_confirmation_required !== 'boolean' ||
+                ![data.start_date,data.end_date].every(v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) ||
+                ![data.apps_total,data.directions_total,data.reusable_directions].every(count) ||
+                data.directions_total !== 2*data.apps_total || data.reusable_directions > data.directions_total)
+                throw new Error('The extractor did not return a valid resume preview.');
+            const connection = profiles[profile] || {};
+            const target = [profile, data.pce_url || connection.pce_url, (data.org_id || connection.org_id) && 'org ' + (data.org_id || connection.org_id)].filter(Boolean).join(' · ');
+            $('resumeScope').textContent = target + ' · ' + data.start_date + ' through ' + data.end_date + ' UTC' +
+                (typeof data.include_detail === 'boolean' ? ' · ' + (data.include_detail ? 'Detailed traffic CSVs' : 'Dependency summaries') : '');
+            $('resumeFilters').textContent = 'Excluded sources: ' + (data.exclude_src || 'none') + ' · Excluded destinations: ' + (data.exclude_dst || 'none');
+            $('resumeCounts').textContent = data.apps_total.toLocaleString() + ' applications · ' + data.reusable_directions.toLocaleString() +
+                ' of ' + data.directions_total.toLocaleString() + ' directions are candidates for reuse. Files are validated on resume; unfinished work still needs to be queried.';
+            show('resumeWarnings', Array.isArray(data.warnings) ? data.warnings.filter(s=>typeof s === 'string').join(' ') : '');
+            $('legacyConfirmation').hidden = !data.legacy_confirmation_required;
+            preview = {profile,folder,token:data.resume_token,legacy:data.legacy_confirmation_required};
+            $('resumePreview').hidden = false; show('previewStatus','Preview ready.');
+        } catch (err) {
+            if (version === previewGeneration) show('previewStatus', 'Could not preview this sweep: ' + (err.name === 'AbortError' ? 'timed out checking the saved files.' : err.message));
+        } finally {
+            clearTimeout(timeout);
+            if (version === previewGeneration) { previewRequest = null; updateControls(); }
+        }
+    }
     function updateControls() {
         const active = !!state?.running || ['discovering','running','cancelling'].includes(state?.status);
+        const resume = resuming();
         $('startBtn').disabled = pending || !reachable || active || !$('profile').value ||
-            !$('savePath').value.trim() || !SweepView.range($('endDate').value) || !SweepView.concurrency($('concurrency').value) || picker.blocked();
+            !SweepView.concurrency($('concurrency').value) || (resume ? !reviewed() :
+                !$('savePath').value.trim() || !SweepView.range($('endDate').value) || picker.blocked());
+        $('startBtn').textContent = resume ? 'Resume sweep' : 'Start 30-day sweep';
         $('runFields').disabled = active || pending;
-        $('scopeFields').disabled = active || pending;
-        $('detail').disabled = active || pending;
-        $('keepDirectionalDetail').disabled = active || pending || !$('detail').checked;
+        $('resumeFields').hidden = !resume;
+        $('resumeFields').disabled = !resume || active || pending;
+        $('previewResume').disabled = !resume || active || pending || !reachable || !!previewRequest || !$('profile').value || !$('resumeFrom').value.trim();
+        $('freshFields').hidden = $('scopeFields').hidden = $('freshOptions').hidden = resume;
+        $('freshFields').disabled = $('scopeFields').disabled = active || pending || resume;
+        $('detail').disabled = active || pending || resume;
+        $('keepDirectionalDetail').disabled = active || pending || resume || !$('detail').checked;
         $('cancelBtn').hidden = !active;
         $('cancelBtn').disabled = pending || !reachable || state?.status === 'cancelling';
     }
@@ -342,6 +399,8 @@ function makeSweepPicker($, onChange) {
         const total = reply.apps_total || 0, done = reply.apps_done || 0;
         $('progressText').textContent = [(reply.directions_done || 0).toLocaleString() + ' of ' + (total * 2).toLocaleString() + ' directions processed',
             done.toLocaleString() + ' of ' + total.toLocaleString() + ' applications processed in both directions'].join(' · ');
+        show('resumeProgress', reply.reused_directions || reply.reused_windows ?
+            'Reused from disk: ' + (reply.reused_directions || 0).toLocaleString() + ' directions · ' + (reply.reused_windows || 0).toLocaleString() + ' windows.' : '');
         renderActiveQueries(reply, limit);
         const progress = $('appProgress');
         progress.max = Math.max(1, total * 2);
@@ -410,7 +469,12 @@ function makeSweepPicker($, onChange) {
     $('savePath').addEventListener('input', updateControls);
     $('concurrency').addEventListener('change', updateControls);
     $('detail').addEventListener('change', updateControls);
+    $('sweepMode').addEventListener('change', () => { forgetPreview(); show('actionNotice',''); updateControls(); });
+    $('resumeFrom').addEventListener('input', () => { forgetPreview(); updateControls(); });
+    $('previewResume').addEventListener('click', previewSavedSweep);
+    $('confirmLegacy').addEventListener('change', updateControls);
     $('profile').addEventListener('change', () => {
+        forgetPreview();
         const name = $('profile').value;
         const profile = Object.hasOwn(profiles, name) ? profiles[name] : {};
         const path = profile.save_path || '';
@@ -422,6 +486,13 @@ function makeSweepPicker($, onChange) {
     $('runForm').addEventListener('submit', event => {
         event.preventDefault();
         if ($('startBtn').disabled) return;
+        if (resuming()) {
+            if (!reviewed()) return;
+            const body = {profile_name:preview.profile,resume_from:preview.folder,resume_token:preview.token,
+                confirm_legacy:preview.legacy && $('confirmLegacy').checked,concurrency:SweepView.concurrency($('concurrency').value)};
+            forgetPreview();
+            action('resume',body); return;
+        }
         action('start', {profile_name:$('profile').value, end_date:$('endDate').value, save_path:$('savePath').value.trim(), order:$('order').value,
             concurrency:SweepView.concurrency($('concurrency').value), include_detail:$('detail').checked, keep_directional_detail:$('detail').checked && $('keepDirectionalDetail').checked,
             ...picker.payload()});

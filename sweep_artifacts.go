@@ -64,16 +64,18 @@ type sweepAppReportRecord struct {
 }
 
 type sweepArtifacts struct {
-	scope           *sweepRunScope
-	Dir             string
-	root            *os.Root
-	apps            []illumio.Label
-	byName          map[string]int
-	keys            []string
-	start, end      time.Time
-	detail          bool
-	cleanupDetail   bool                   // immutable after workers start; never set in offline conversion
-	publishedDetail map[string]os.FileInfo // run-owned file identities, under pendingMu
+	resume            *sweepResumeBinding
+	checkpointWindows bool // live RC9 sweeps; offline conversion never produces checkpoints
+	scope             *sweepRunScope
+	Dir               string
+	root              *os.Root
+	apps              []illumio.Label
+	byName            map[string]int
+	keys              []string
+	start, end        time.Time
+	detail            bool
+	cleanupDetail     bool                   // immutable after workers start; never set in offline conversion
+	publishedDetail   map[string]os.FileInfo // run-owned file identities, under pendingMu
 	// Each worker owns its direction's unpublished rows and files. Only the
 	// progress records and the replacement of the shared manifest serialize.
 	manifestMu sync.Mutex
@@ -254,7 +256,8 @@ func (a *sweepArtifacts) writeRunManifest(status, combined string, replace bool)
 		Directions []sweepDirectionRecord `json:"directions"`
 		AppReports []sweepAppReportRecord `json:"app_reports,omitempty"`
 		Scope      *sweepRunScope         `json:"query_scope,omitempty"`
-	}{version, a.start, a.end, status, combined, sweepOwnershipNote, a.records, reports, a.scope}, replace)
+		Resume     *sweepResumeBinding    `json:"resume,omitempty"`
+	}{version, a.start, a.end, status, combined, sweepOwnershipNote, a.records, reports, a.scope, a.resume}, replace)
 }
 
 // Called for an app immediately after its destination scan (the plan always
@@ -416,6 +419,7 @@ type sweepCounts struct {
 }
 
 type sweepDirectionWriter struct {
+	checkpoints      *sweepWindowStore
 	a                *sweepArtifacts
 	slot             int
 	record           *sweepDirectionRecord
@@ -587,6 +591,10 @@ func (w *sweepDirectionWriter) commit(win ExtractionWindow, rows []illumio.Traff
 	if w.err != nil {
 		return w.err
 	}
+	if w.a.checkpointWindows {
+		w.err = w.commitCheckpoint(win, rows)
+		return w.err
+	}
 	if err := w.startDetail(); err != nil {
 		w.err = err
 		return err
@@ -635,6 +643,7 @@ func (w *sweepDirectionWriter) edgeRow(e sweepEdge, v sweepCounts, status string
 // A write failure is not a missing PCE interval: discard the unfinished
 // detail file and never advertise it as a valid partial traffic report.
 func (w *sweepDirectionWriter) abort() {
+	w.closeCheckpoints(false)
 	if w.raw != nil {
 		w.raw.discard()
 	}
@@ -713,6 +722,9 @@ func (w *sweepDirectionWriter) finish(missing []ExtractionWindow, interruption e
 		if err = w.csv.Error(); err != nil {
 			return files, err
 		}
+		if err = w.materializeCheckpointDetails(); err != nil {
+			return files, err
+		}
 		files.Detail = stem + ".traffic.csv"
 		if err = w.raw.publish(files.Detail, false); err != nil {
 			return files, err
@@ -747,6 +759,19 @@ func (w *sweepDirectionWriter) finish(missing []ExtractionWindow, interruption e
 	w.a.records[w.slot] = rec
 	if err = w.a.writeRunManifest("in progress", "", true); err != nil {
 		return files, err
+	}
+	// Do not discard the last durable representation of a committed window
+	// if the process dies before the final CSV/coverage names are persisted.
+	if w.checkpoints != nil {
+		names := []string{files.CSV, files.Coverage}
+		if files.Detail != "" {
+			names = append(names, files.Detail)
+		}
+		if w.a.syncHandoff(names) == nil {
+			w.closeCheckpoints(true)
+		} else {
+			w.closeCheckpoints(false)
+		}
 	}
 	return files, nil
 }

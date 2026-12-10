@@ -99,6 +99,54 @@ test('picker validates addresses independently, never treats typed policy text a
   for (const value of ['255.255.255.256','LG-SCANNERS','10.0.0.1/33','2001:db8::/129','2001::db8::1','fe80::1%eth0','127.01.0.1','127.1','::1]/host']) assert.equal(helpers.address(value),false,value);
 });
 
+test('resume previews are bound to the selected folder and profile; only reviewed scope can be submitted',async()=>{
+  const {document,get,window}=fakeDOM(), previews=[], starts=[];
+  get('concurrency').value='3';
+  const reply=(data,status=200)=>({ok:status===200,status,json:async()=>data});
+  const seed={resume_token:'reviewed',legacy_confirmation_required:true,start_date:'2026-01-10',end_date:'2026-02-08',
+    apps_total:5,directions_total:10,reusable_directions:6,include_detail:true,exclude_src:'group:Scanners',
+    exclude_dst:'app:Test',warnings:['Some entries require validation.'],pce_url:'https://one.test',org_id:'3'};
+  const fetch=async(url,opts={})=>{
+    const route=new URL(url,'http://localhost:18443').pathname;
+    if(route==='/api/profiles/get') return reply({A:{pce_url:'https://one.test',org_id:'3'},B:{pce_url:'https://two.test',org_id:'4'}});
+    if(route==='/api/app-sweep/status')return reply({running:false,status:'idle'});
+    if(route==='/api/discovery/cached')return reply(null,204);
+    if(route==='/api/app-sweep/resume/preview')return new Promise(resolve=>previews.push({body:JSON.parse(opts.body),resolve,signal:opts.signal}));
+    if(route==='/api/app-sweep/resume'){starts.push(JSON.parse(opts.body));return reply({running:true,status:'running',run_id:'resumed',apps_total:5});}
+    assert.fail('Unexpected fetch '+route);
+  };
+  const ctx=vm.createContext({document,window,fetch,location:{origin:'http://localhost:18443'},URL,URLSearchParams,AbortController,Option,
+    Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},sessionStorage:{getItem(){return '';}},setTimeout:()=>1,clearTimeout(){}});
+  vm.runInContext(code,ctx); await settle();
+  const fire=(id,type)=>get(id).dispatchEvent({type,preventDefault(){}});
+  get('profile').value='A';fire('profile','change');get('sweepMode').value='resume';fire('sweepMode','change');
+  assert.equal(get('previewResume').disabled,true);assert.equal(get('freshFields').disabled,true);
+  assert.equal(get('scopeFields').hidden,true);assert.equal(get('detail').disabled,true);
+  get('resumeFrom').value='/old';fire('resumeFrom','input');fire('previewResume','click');
+  assert.deepEqual(previews[0].body,{profile_name:'A',resume_from:'/old'});assert.equal(get('previewResume').disabled,true);
+  get('resumeFrom').value='/new';fire('resumeFrom','input');assert.equal(previews[0].signal.aborted,true);
+  fire('previewResume','click');previews[1].resolve(reply(seed));await settle();
+  assert.equal(get('resumePreview').hidden,false);assert.equal(get('startBtn').disabled,true);
+  assert.match(get('resumeScope').textContent,/https:\/\/one.test · org 3 · 2026-01-10 through 2026-02-08/);
+  assert.match(get('resumeCounts').textContent,/6 of 10 directions are candidates/);assert.match(get('resumeFilters').textContent,/group:Scanners/);
+  assert.match(get('resumeWarnings').textContent,/require validation/);assert.equal(get('confirmLegacy').checked,false);
+  previews[0].resolve(reply({...seed,resume_token:'stale',legacy_confirmation_required:false}));await settle();fire('runForm','submit');assert.equal(starts.length,0);
+  get('confirmLegacy').checked=true;fire('confirmLegacy','change');assert.equal(get('startBtn').disabled,false);
+  get('profile').value='B';fire('profile','change');assert.equal(get('resumePreview').hidden,true);assert.equal(get('confirmLegacy').checked,false);fire('runForm','submit');assert.equal(starts.length,0);
+  fire('previewResume','click');previews.at(-1).resolve(reply({error:'Different PCE; choose the original profile.'},400));await settle();
+  assert.match(get('previewStatus').textContent,/Different PCE/);assert.equal(get('startBtn').disabled,true);
+  get('profile').value='A';fire('profile','change');fire('previewResume','click');
+  previews.at(-1).resolve(reply({...seed,legacy_confirmation_required:undefined}));await settle();
+  assert.match(get('previewStatus').textContent,/valid resume preview/);assert.equal(get('startBtn').disabled,true);
+  fire('previewResume','click');previews.at(-1).resolve(reply(seed));await settle();get('confirmLegacy').checked=true;fire('confirmLegacy','change');
+  get('concurrency').value='2';fire('concurrency','change');
+  // Today's date and unresolved fresh sweep selections cannot change resumed scope.
+  get('savePath').value='';get('endDate').value='invalid';get('order').value='sources_first';get('detail').checked=false;
+  fire('runForm','submit');await settle();
+  assert.deepEqual(starts,[{profile_name:'A',resume_from:'/new',resume_token:'reviewed',confirm_legacy:true,concurrency:2}]);
+  assert.equal(get('confirmLegacy').checked,false);assert.equal(get('resumePreview').hidden,true);assert.equal(get('startBtn').disabled,true);
+});
+
 test('picker never applies a stale discovery response, silently skips a legacy exclusion, or guesses same-name objects', async () => {
   const {document,get} = fakeDOM(), requests=[];
   const fetch = (url,opts) => new Promise(resolve => requests.push({url,opts,resolve}));

@@ -49,11 +49,17 @@ type savedSweep struct {
 	Status     string                 `json:"status"`
 	Directions []sweepDirectionRecord `json:"directions"`
 	AppReports []sweepAppReportRecord `json:"app_reports"`
+	Scope      *sweepRunScope         `json:"query_scope"`
+	Resume     *sweepResumeBinding    `json:"resume"`
 }
 
 // Rebuild the table of discovered labels, including labels whose directions
 // never started. Name-based identity must use the full original inventory.
 func (m *savedSweep) configure(a *sweepArtifacts) error {
+	return m.configureSavedInventory(a, false)
+}
+
+func (m *savedSweep) configureSavedInventory(a *sweepArtifacts, allowUnfinished bool) error {
 	if (m.Version != 1 && m.Version != 2) || m.Start.IsZero() || !m.End.After(m.Start) ||
 		(m.Status != "in progress" && m.Status != "partial" && m.Status != "complete") ||
 		len(m.Directions) == 0 || len(m.Directions)%2 != 0 {
@@ -133,7 +139,7 @@ func (m *savedSweep) configure(a *sweepArtifacts) error {
 		}
 		published++
 	}
-	if published == 0 {
+	if published == 0 && !allowUnfinished {
 		return errors.New("no finalized directions in the sweep manifest")
 	}
 	return nil

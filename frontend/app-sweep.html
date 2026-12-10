@@ -119,9 +119,47 @@
             <p class="muted mt-2 text-sm">Search all policy decisions for each discovered <strong>app</strong> label, both as the source (outbound) and as the destination (inbound). Blocked attempts are included and do not prove successful connectivity.</p>
             <form id="runForm" class="mt-4">
                 <fieldset id="runFields" class="sweep-fields">
+                    <label class="field">Sweep action
+                        <select id="sweepMode"><option value="new" selected>Start a new sweep</option><option value="resume">Resume a previous sweep</option></select>
+                    </label>
                     <label class="field">Saved PCE profile
                         <select id="profile" required><option value="">Choose a saved profile</option></select>
                     </label>
+                    <label class="field">Concurrent queries
+                        <select id="concurrency" aria-describedby="concurrencyHelp">
+                            <option value="1">1</option>
+                            <option value="2">2</option>
+                            <option value="3" selected>3</option>
+                        </select>
+                    </label>
+                </fieldset>
+                <p id="profileHelp" class="mt-2 text-sm muted" hidden>No saved profiles found. <a class="text-link" href="/">Save a PCE profile in Extractor</a> first.</p>
+                <p id="concurrencyHelp" class="muted mt-2 text-sm">Choose fewer concurrent queries to reduce PCE load. This does not change query windows or report contents.</p>
+
+                <fieldset id="resumeFields" class="mt-4 scope-picker" hidden disabled>
+                    <h3 class="font-semibold">Resume from a saved sweep</h3>
+                    <p class="muted mt-2 text-sm">Stop the original sweep and wait for it to finish saving. Paste the full path to the <code>app-dependencies-…</code> folder containing <code>sweep-coverage.json</code>, not the path to a CSV or the parent folder.</p>
+                    <label class="field mt-3">Previous sweep folder on this computer
+                        <input id="resumeFrom" type="text" placeholder="Full path to the previous sweep folder" autocomplete="off" spellcheck="false">
+                    </label>
+                    <div class="controls mt-3">
+                        <button type="button" id="previewResume" class="action" disabled>Preview saved sweep</button>
+                        <span id="previewStatus" class="muted text-sm" role="status"></span>
+                    </div>
+                    <section id="resumePreview" aria-label="Saved sweep preview" class="mt-3" hidden>
+                        <h4 class="font-semibold">Scope to resume</h4>
+                        <p id="resumeScope" class="mt-2 text-sm"></p>
+                        <p id="resumeFilters" class="path text-sm"></p>
+                        <p id="resumeCounts" class="mt-2 text-sm"></p>
+                        <p id="resumeWarnings" class="notice path mt-2 text-sm" hidden></p>
+                        <div id="legacyConfirmation" class="notice mt-2 text-sm" hidden>
+                            <p>This older sweep did not record its PCE identity. Similar application labels do not prove that it came from the same environment.</p>
+                            <label><input type="checkbox" id="confirmLegacy"> I confirm that this folder came from the PCE and organization shown above, and the original sweep has stopped.</label>
+                        </div>
+                    </section>
+                    <p class="muted mt-2 text-sm">Resume keeps the original UTC dates, application list and exclusions. It writes to a new folder alongside the original. Keep the whole original folder intact; allow space for another copy of its saved results plus the remaining traffic.</p>
+                </fieldset>
+                <fieldset id="freshFields" class="sweep-fields mt-4">
                     <label class="field">End date (UTC, inclusive)
                         <input id="endDate" type="date" aria-describedby="dateRange">
                     </label>
@@ -132,13 +170,6 @@
                         <select id="order">
                             <option value="per_app" selected>Source and destination for each app</option>
                             <option value="sources_first">All sources, then all destinations</option>
-                        </select>
-                    </label>
-                    <label class="field">Concurrent queries
-                        <select id="concurrency" aria-describedby="concurrencyHelp">
-                            <option value="1">1</option>
-                            <option value="2">2</option>
-                            <option value="3" selected>3</option>
                         </select>
                     </label>
                 </fieldset>
@@ -176,14 +207,14 @@
                     </div>
                     <p id="selectionIssue" role="status" class="notice mt-2 text-sm" hidden></p>
                 </fieldset>
-                <p id="profileHelp" class="mt-2 text-sm muted" hidden>No saved profiles found. <a class="text-link" href="/">Save a PCE profile in Extractor</a> first.</p>
+                <div id="freshOptions">
                 <p id="dateRange" class="muted mt-2 text-sm"></p>
-                <p id="concurrencyHelp" class="muted mt-2 text-sm">This limit applies to the whole sweep. Choose a lower number to reduce PCE load; the query windows and report contents stay the same.</p>
                 <label class="mt-3 block text-sm"><input type="checkbox" id="detail" checked aria-describedby="detailHelp"> Include detailed traffic rows in CSVs</label>
                 <p id="detailHelp" class="muted mt-2 text-sm">Each app gets one CSV to share. Leave this checked for individual PCE rows with IPs, ports, labels, policy decisions, flow counts and timestamps. Clear it for a smaller dependency summary.</p>
                 <label class="mt-3 block text-sm"><input type="checkbox" id="keepDirectionalDetail" aria-describedby="storageHelp"> Also keep separate inbound and outbound traffic CSVs</label>
                 <p id="storageHelp" class="muted mt-2 text-sm">Normally, each app’s directional files are removed after its report and any recovery CSV are safely saved. The recovery CSV keeps only alternate observations of internal traffic left out of the report to avoid double counting. Interrupted apps keep their originals. Active queries can each write a large <code>.pending-…</code> file; allow space for the combined output as well. Choose per-app order and fewer concurrent queries to reduce peak storage.</p>
                 <p class="muted mt-2 text-sm">Only queries above the PCE row limit are split. If a five-minute window is still capped, the available rows are kept and the output is marked <strong>partial</strong>. A failed window is missing coverage, not zero traffic.</p>
+                </div>
                 <div class="controls mt-4"><button id="startBtn" class="action primary" type="submit" disabled>Start 30-day sweep</button></div>
             </form>
             <p id="actionNotice" role="alert" class="notice mt-3 text-sm" hidden></p>
@@ -196,6 +227,7 @@
             <div id="runProgress" hidden>
                 <p id="runScope" class="muted mt-2 text-sm"></p>
                 <p id="progressText" class="mt-3 text-sm"></p>
+                <p id="resumeProgress" class="muted text-sm" hidden></p>
                 <progress id="appProgress" aria-label="Application directions processed"></progress>
                 <div id="activeQueryStatus" class="mt-2 text-sm" hidden>
                     <p id="activeQueryCount" class="font-semibold"></p>

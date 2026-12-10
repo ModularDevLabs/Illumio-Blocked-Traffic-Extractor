@@ -75,6 +75,8 @@ type appSweepStatus struct {
 	ExcludedDirections    int                `json:"excluded_directions"`
 	CleanupWarnings       int                `json:"cleanup_warnings"`
 	LastCleanupWarning    string             `json:"last_cleanup_warning,omitempty"`
+	ReusedDirections      int                `json:"reused_directions,omitempty"`
+	ReusedWindows         int                `json:"reused_windows,omitempty"`
 	ActiveQueries         []sweepActiveQuery `json:"active_queries"`
 	Complete              int                `json:"complete_windows"`
 	Capped                int                `json:"capped_windows"`
@@ -118,6 +120,8 @@ func (m *appSweepManager) register(mux *http.ServeMux) {
 		}
 	})
 	mux.HandleFunc("/api/app-sweep/start", m.start)
+	mux.HandleFunc("/api/app-sweep/resume/preview", m.resumeHandler(true))
+	mux.HandleFunc("/api/app-sweep/resume", m.resumeHandler(false))
 	mux.HandleFunc("/api/app-sweep/status", func(w http.ResponseWriter, r *http.Request) {
 		if !requireMethod(w, r, http.MethodGet) {
 			return
@@ -225,19 +229,24 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 	req.Folder = dir.Name()
 	_ = dir.Close()
 
+	m.launch(w, req, cfg, start, end, nil)
+}
+
+// On success the worker takes ownership of the pinned resume input.
+func (m *appSweepManager) launch(w http.ResponseWriter, req appSweepRequest, cfg Config, start, end time.Time, src *sweepResumeInput) bool {
 	state.Mu.Lock()
 	m.mu.Lock()
 	if state.CancelFunc != nil || state.SweepActive || m.cancel != nil {
 		m.mu.Unlock()
 		state.Mu.Unlock()
 		writeJSONError(w, 409, "an extraction is already running; wait for it to finish")
-		return
+		return false
 	}
 	if m.parent.Err() != nil {
 		m.mu.Unlock()
 		state.Mu.Unlock()
 		writeJSONError(w, 503, "the application is shutting down")
-		return
+		return false
 	}
 	ctx, cancel := context.WithCancel(m.parent)
 	state.SweepActive = true
@@ -260,7 +269,10 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 	state.Mu.Unlock()
 	go func() {
-		status, msg := m.run(ctx, cfg, req, start, end)
+		status, msg := m.run(ctx, cfg, req, start, end, src)
+		if src != nil {
+			src.Close()
+		}
 		// Release the shared PCE slot only after the final artifacts are closed.
 		state.Mu.Lock()
 		m.mu.Lock()
@@ -277,6 +289,7 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 		close(done)
 	}()
 	writeSweepStatus(w, http.StatusAccepted, result)
+	return true
 }
 
 func (m *appSweepManager) wait() {
@@ -402,7 +415,7 @@ func (m *appSweepManager) download(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, name, info.ModTime(), f)
 }
 
-func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepRequest, start, end time.Time) (string, string) {
+func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepRequest, start, end time.Time, src *sweepResumeInput) (string, string) {
 	client := illumio.NewClient(cfg.PCEURL, cfg.OrgID, cfg.APIKey, cfg.APISecret)
 	var dims []string
 	var allLabels []illumio.Label
@@ -444,6 +457,19 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		return false
 	})
 	m.update(func(s *appSweepStatus) { s.ExcludedApps = len(scope.OmittedApps) })
+	if src != nil {
+		if err := verifySweepResumePlan(src, apps, filters); err != nil {
+			return "failed", "No traffic queries were submitted: " + err.Error()
+		}
+		apps = src.Apps // Retain original indices, filenames and estate ownership.
+		if len(src.Keys) > 0 {
+			dims = src.Keys
+		}
+		if src.Scope != nil {
+			scope.OmittedApps = slices.Clone(src.Scope.OmittedApps)
+		}
+		m.update(func(s *appSweepStatus) { s.ExcludedApps = len(scope.OmittedApps) })
+	}
 	if len(apps) == 0 {
 		return "failed", "All discovered applications are excluded on both sides. No traffic queries were submitted."
 	}
@@ -452,7 +478,12 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		return "failed", "Could not create sweep output: " + err.Error()
 	}
 	defer a.Close()
+	if src != nil && len(src.Keys) > 0 && !slices.Equal(a.keys, src.Keys) {
+		return "failed", "The original traffic CSV schema could not be reproduced; no queries ran."
+	}
 	a.cleanupDetail = !req.KeepDirectionalDetail && req.Detail
+	a.resume = newSweepResumeBinding(cfg, req, a.keys, filters)
+	a.checkpointWindows = true
 	if scope.Source != "" || scope.Destination != "" {
 		a.scope = &scope
 		for i, app := range apps {
@@ -497,7 +528,56 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		}
 		return err
 	}
+	reused := make([]bool, len(apps))
+	if src != nil {
+		for i, app := range apps {
+			if ctx.Err() != nil {
+				return "cancelled", "Stopped during resume preparation. Keep the original folder; no new traffic queries ran."
+			}
+			m.update(func(s *appSweepStatus) {
+				s.Message = "Checking saved results for " + app.Value + " before querying missing traffic."
+			})
+			ok, err := src.importFinishedApp(ctx, a, i)
+			if err != nil {
+				if ctx.Err() != nil {
+					return "cancelled", "Stopped during resume preparation. The original folder is unchanged."
+				}
+				return "failed", "Could not import saved results for " + app.Value + ": " + err.Error() + ". The original folder is unchanged."
+			}
+			if !ok {
+				continue
+			}
+			reused[i] = true
+			for side := range 2 {
+				rec := a.records[2*i+side]
+				cov, err := src.coverage(ctx, 2*i+side)
+				if err != nil {
+					return "failed", err.Error()
+				}
+				m.update(func(s *appSweepStatus) {
+					s.ReusedDirections++
+					if rec.ExcludedByFilter {
+						s.ExcludedDirections++
+					} else {
+						s.Complete += len(cov.Complete)
+						s.Capped += len(cov.Capped)
+						s.ReusedWindows += len(cov.Complete) + len(cov.Capped)
+					}
+				})
+				for _, name := range []string{rec.CSV, rec.Coverage, rec.Detail} {
+					m.publish(name, app.Value, rec.Direction, rec.Status, "")
+				}
+				m.publish(rec.Recovery, app.Value, rec.Direction, rec.Status, "overlap_recovery")
+			}
+			report := a.appReports[i]
+			m.publish(report.CSV, app.Value, "both", report.Coverage, "app_report")
+			m.update(func(s *appSweepStatus) { s.AppsDone++; s.DirectionsDone += 2 })
+		}
+	}
 	runErr := runSweepPlan(ctx, len(apps), req.Concurrency, req.Order, func(ctx context.Context, i int, direction string) error {
+		if reused[i] {
+			return nil
+		}
 		app := apps[i]
 		untrack := m.trackDirection(sweepActiveQuery{App: app.Value, Direction: direction, index: i})
 		defer untrack()
@@ -506,35 +586,68 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		capped := false
 		var sinkErr error
 		excluded := filters.excludesAnchor(app, direction)
-		visitErr := runFilteredSweepDirection(ctx, app, direction, start, end, filters, client.FetchDayOfTraffic, func(window ExtractionWindow, rows []illumio.TrafficFlow) error {
-			if window.Reason != "" && window.RetainedRows == 0 {
-				gaps = append(gaps, window)
-				m.update(func(s *appSweepStatus) { s.Missing++ })
+		windows := []ExtractionWindow{{Start: start, EndExclusive: end}}
+		if src != nil {
+			var err error
+			windows, err = src.seedDirection(ctx, w)
+			if err != nil {
+				w.abort()
+				return fmt.Errorf("restoring %s (%s): %w", app.Value, direction, err)
+			}
+			capped = len(w.capped) > 0
+			m.update(func(s *appSweepStatus) {
+				if !excluded {
+					s.Complete += len(w.complete)
+					s.Capped += len(w.capped)
+					s.ReusedWindows += len(w.complete) + len(w.capped)
+				}
+				if len(windows) == 0 {
+					s.ReusedDirections++
+					if excluded {
+						s.ExcludedDirections++
+					}
+				}
+			})
+		}
+		var visitErr error
+		for j, gap := range windows {
+			visitErr = runFilteredSweepDirection(ctx, app, direction, gap.Start, gap.EndExclusive, filters, client.FetchDayOfTraffic, func(window ExtractionWindow, rows []illumio.TrafficFlow) error {
+				if window.Reason != "" && window.RetainedRows == 0 {
+					gaps = append(gaps, window)
+					m.update(func(s *appSweepStatus) { s.Missing++ })
+					return nil
+				}
+				if e := w.commit(window, rows); e != nil {
+					sinkErr = e
+					return e
+				}
+				m.update(func(s *appSweepStatus) {
+					if window.RetainedRows > 0 {
+						s.Capped++
+						capped = true
+					} else if excluded {
+						s.ExcludedDirections++
+					} else {
+						s.Complete++
+					}
+				})
 				return nil
-			}
-			if e := w.commit(window, rows); e != nil {
-				sinkErr = e
-				return e
-			}
-			m.update(func(s *appSweepStatus) {
-				if window.RetainedRows > 0 {
-					s.Capped++
-					capped = true
-				} else if excluded {
-					s.ExcludedDirections++
-				} else {
-					s.Complete++
-				}
+			}, func(line string) {
+				log.Printf("[app sweep %s %s] %s", app.Value, direction, line)
+				m.update(func(s *appSweepStatus) {
+					if s.Status != "cancelling" {
+						s.Message = line
+					}
+				})
 			})
-			return nil
-		}, func(line string) {
-			log.Printf("[app sweep %s %s] %s", app.Value, direction, line)
-			m.update(func(s *appSweepStatus) {
-				if s.Status != "cancelling" {
-					s.Message = line
+			if visitErr != nil {
+				for _, pending := range windows[j+1:] {
+					pending.Reason = "sweep stopped: " + visitErr.Error()
+					gaps = append(gaps, pending)
 				}
-			})
-		})
+				break
+			}
+		}
 		if sinkErr != nil {
 			w.abort()
 			return fmt.Errorf("saving %s (%s): %w", app.Value, direction, sinkErr)
