@@ -82,6 +82,9 @@ type appSweepStatus struct {
 	Capped                int                `json:"capped_windows"`
 	Missing               int                `json:"missing_windows"`
 	OutputDir             string             `json:"output_dir"`
+	PCEWaitReason         string             `json:"pce_wait_reason,omitempty"`
+	PCEWaitSince          string             `json:"pce_wait_since,omitempty"`
+	PCERetryAt            string             `json:"pce_retry_at,omitempty"`
 	Message               string             `json:"message"`
 	Artifacts             []sweepDownload    `json:"artifacts"`
 	ArtifactCount         int                `json:"artifact_count"`
@@ -307,11 +310,40 @@ func (m *appSweepManager) update(fn func(*appSweepStatus)) {
 	fn(&m.status)
 }
 
+func (m *appSweepManager) reportOutage(wait sweepOutageStatus) {
+	m.update(func(s *appSweepStatus) {
+		s.PCEWaitReason, s.PCEWaitSince, s.PCERetryAt = "", "", ""
+		if s.Status == "cancelling" {
+			return
+		}
+		if wait.Stage == "" {
+			if s.OutputDir == "" {
+				s.Status = "discovering"
+			} else {
+				s.Status = "running"
+			}
+			s.Message = "PCE connection wait ended."
+		} else {
+			s.Status = "waiting_for_pce"
+			s.PCEWaitReason = wait.Stage
+			s.PCEWaitSince = wait.Since.Format(time.RFC3339)
+			s.Message = "Waiting for the PCE connection: " + wait.Stage + "."
+			if wait.RetryAt.IsZero() {
+				s.Message += " Retrying now."
+			} else {
+				s.PCERetryAt = wait.RetryAt.Format(time.RFC3339)
+				s.Message += " Next retry: " + s.PCERetryAt + "."
+			}
+		}
+		log.Printf("[app sweep] %s", s.Message)
+	})
+}
+
 func (m *appSweepManager) trackDirection(q sweepActiveQuery) func() {
 	m.update(func(s *appSweepStatus) {
 		s.ActiveQueries = append(s.ActiveQueries, q)
 		s.App, s.Direction = s.ActiveQueries[0].App, s.ActiveQueries[0].Direction
-		if s.Status != "cancelling" {
+		if s.Status != "cancelling" && s.Status != "waiting_for_pce" {
 			s.Message = "Querying " + q.App + " as " + q.Direction + "."
 		}
 	})
@@ -417,11 +449,11 @@ func (m *appSweepManager) download(w http.ResponseWriter, r *http.Request) {
 
 func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepRequest, start, end time.Time, src *sweepResumeInput) (string, string) {
 	client := illumio.NewClient(cfg.PCEURL, cfg.OrgID, cfg.APIKey, cfg.APISecret)
+	gate := newSweepOutage(5*time.Second, time.Minute, m.reportOutage)
 	var dims []string
 	var allLabels []illumio.Label
-	discoveryCtx, stopDiscovery := context.WithTimeout(ctx, 15*time.Minute)
-	apps, err := discoverSweepApps(discoveryCtx, func(c context.Context) ([]illumio.Label, error) {
-		labels, e := client.GetLabels(c)
+	apps, err := discoverSweepApps(ctx, func(c context.Context) ([]illumio.Label, error) {
+		labels, e := duringSweepPCE(c, gate, "Loading application labels", 15*time.Minute, client.GetLabels)
 		if e == nil {
 			allLabels = labels
 			seen := map[string]bool{}
@@ -436,9 +468,10 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 	})
 	var filters sweepExclusions
 	if err == nil {
-		filters, err = resolvePickedSweepExclusions(discoveryCtx, allLabels, req, client.GetLabelGroups, client.GetIPLists)
+		filters, err = duringSweepPCE(ctx, gate, "Checking exclusions", 15*time.Minute, func(c context.Context) (sweepExclusions, error) {
+			return resolvePickedSweepExclusions(c, allLabels, req, client.GetLabelGroups, client.GetIPLists)
+		})
 	}
-	stopDiscovery()
 	if ctx.Err() != nil {
 		return "cancelled", "Cancelled before any application queries ran."
 	}
@@ -611,7 +644,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		}
 		var visitErr error
 		for j, gap := range windows {
-			visitErr = runFilteredSweepDirection(ctx, app, direction, gap.Start, gap.EndExclusive, filters, client.FetchDayOfTraffic, func(window ExtractionWindow, rows []illumio.TrafficFlow) error {
+			visitErr = runFilteredSweepDirectionWithGate(ctx, gate, app, direction, gap.Start, gap.EndExclusive, filters, client.FetchDayOfTraffic, func(window ExtractionWindow, rows []illumio.TrafficFlow) error {
 				if window.Reason != "" && window.RetainedRows == 0 {
 					gaps = append(gaps, window)
 					m.update(func(s *appSweepStatus) { s.Missing++ })
@@ -635,7 +668,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 			}, func(line string) {
 				log.Printf("[app sweep %s %s] %s", app.Value, direction, line)
 				m.update(func(s *appSweepStatus) {
-					if s.Status != "cancelling" {
+					if s.Status != "cancelling" && s.Status != "waiting_for_pce" {
 						s.Message = line
 					}
 				})

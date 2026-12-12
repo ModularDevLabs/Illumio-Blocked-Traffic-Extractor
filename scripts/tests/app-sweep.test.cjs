@@ -94,6 +94,33 @@ function fakeDOM() {
 }
 const Option = class {constructor(text,value){this.text=text;this.value=value;}};
 
+test('PCE wait keeps the live run stoppable; browser disconnection is a different state', async () => {
+  const {document,get,window} = fakeDOM();
+  let state = {status:'waiting_for_pce', running:true, run_id:'one', output_dir:'/fixture/run',
+    pce_wait_reason:'Billing outbound', pce_wait_since:'2026-01-01T10:30:00Z', pce_retry_at:'2026-01-01T10:31:00Z'};
+  let poll;
+  const fetch = async url => {
+    if (url.startsWith('/api/app-sweep/status') && !state) throw Error('local service unreachable');
+    const data = url.startsWith('/api/app-sweep/status') ? state : {};
+    return {ok:true,status:200,json:async()=>data};
+  };
+  vm.runInContext(code,vm.createContext({document,window,fetch,location:{origin:'http://localhost'},URL,URLSearchParams,AbortController,Option,
+    Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},sessionStorage:{getItem(){return '';}},clearTimeout(){},
+    setTimeout(fn){if(fn.name==='poll') poll=fn;return 1;}}));
+  await settle();
+  assert.equal(get('statusLabel').textContent,'Waiting for PCE connection');
+  assert.match(get('pceWaitNotice').textContent,/without copying saved data again/);
+  assert.match(get('pceWaitNotice').textContent,/Billing outbound.*Next attempt:/);
+  assert.equal(get('cancelBtn').disabled,false); assert.equal(get('startBtn').disabled,true);
+  assert.equal(get('connectionNotice').hidden,true);
+  state=null; await poll();
+  assert.equal(get('pceWaitNotice').hidden,true); assert.equal(get('connectionNotice').hidden,false);
+  assert.equal(get('cancelBtn').disabled,true);
+  state={status:'running',running:true,run_id:'one',output_dir:'/fixture/run'}; await poll();
+  assert.equal(get('statusLabel').textContent,'Sweep in progress'); assert.equal(get('connectionNotice').hidden,true);
+  assert.equal(get('pceWaitNotice').hidden,true); assert.equal(get('cancelBtn').disabled,false);
+});
+
 test('picker validates addresses independently, never treats typed policy text as an address', () => {
   for (const value of ['192.0.2.1','192.0.2.1/0','2001:db8::','::1/128','::ffff:192.0.2.1/64']) assert.equal(helpers.address(value),true,value);
   for (const value of ['255.255.255.256','LG-SCANNERS','10.0.0.1/33','2001:db8::/129','2001::db8::1','fe80::1%eth0','127.01.0.1','127.1','::1]/host']) assert.equal(helpers.address(value),false,value);

@@ -73,7 +73,7 @@
         .outputs { display: grid; }
         .output { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .25rem 1rem; padding: .65rem 0; border-top: 1px solid var(--border); }
         .output a, .text-link { color: var(--text); text-decoration: underline; text-underline-offset: .18em; text-decoration-color: var(--accent); }
-        .output a, .path, #runMessage, #runScope, #cleanupNotice, #activity, #activeQueries { overflow-wrap: anywhere; }
+        .output a, .path, #runMessage, #runScope, #pceWaitNotice, #cleanupNotice, #activity, #activeQueries { overflow-wrap: anywhere; }
         .notice { border-inline-start: 3px solid var(--warn); padding: .5rem .75rem; background: var(--panel-soft); }
         .sweep-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap: 1rem; }
         .controls { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
@@ -223,6 +223,7 @@
         <section class="panel rounded-2xl border p-5" data-auto-collapsible="progress" data-collapse-title="Run progress">
             <h2 class="text-xl font-bold">Run progress</h2>
             <p id="statusLabel" class="mt-2 font-semibold" aria-live="polite">Checking for a sweep…</p>
+            <p id="pceWaitNotice" role="status" class="notice mt-3 text-sm" hidden></p>
             <p id="activity" class="muted text-sm"></p>
             <div id="runProgress" hidden>
                 <p id="runScope" class="muted mt-2 text-sm"></p>

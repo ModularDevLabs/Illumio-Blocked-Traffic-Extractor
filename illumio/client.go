@@ -197,9 +197,25 @@ func (c *Client) openResponseWithClient(ctx context.Context, httpClient *http.Cl
 	// requestURL is derived from a server-side saved PCE profile and is checked
 	// against that exact origin. Async Location URLs and redirects are rejected
 	// unless they retain the same scheme and authority.
+	var watch *pceIOWatch
+	if idle := pceIdleTimeout(ctx); idle > 0 {
+		watch = startPCEWatch(ctx, idle)
+		req = req.WithContext(watch.ctx)
+	}
 	resp, err := httpClient.Do(req)
+	if watch != nil {
+		err = watch.endWait(err)
+		if err == nil {
+			resp.Body = &pceWatchedBody{resp.Body, watch}
+		} else {
+			watch.close()
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}
 	if err != nil {
-		return nil, err
+		return nil, transportFailure(ctx, err, false)
 	}
 	if respectCooldown {
 		c.observeRetryAfter(resp, time.Now())
@@ -217,12 +233,32 @@ func (c *Client) requestWithHeaders(ctx context.Context, method, path string, bo
 		return nil, 0, nil, err
 	}
 	defer resp.Body.Close()
+	if outage := gatewayUnavailable(ctx, resp.StatusCode); outage != nil {
+		return nil, resp.StatusCode, resp.Header.Clone(), outage
+	}
+	if reportConnectivity(ctx) {
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			// The headers are authoritative. Never wait for an explanatory
+			// body and mistake an access denial for a network outage.
+			return nil, resp.StatusCode, resp.Header.Clone(), nil
+		case http.StatusTooManyRequests:
+			return nil, resp.StatusCode, resp.Header.Clone(), fmt.Errorf("rate limit hit")
+		}
+	}
 	if resp.ContentLength > maxResponseBodySize {
 		return nil, resp.StatusCode, resp.Header.Clone(), responseTooLargeError()
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
 	if err != nil {
+		// A failed error-response body must not convert an authorization
+		// denial, rate limit, or validation response into an outage.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			err = transportFailure(ctx, err, true)
+		} else if IsPCEUnavailable(err) {
+			err = fmt.Errorf("error response body interrupted (HTTP %d)", resp.StatusCode)
+		}
 		return nil, resp.StatusCode, resp.Header.Clone(), fmt.Errorf("read PCE response: %w", err)
 	}
 	if len(data) > maxResponseBodySize {
@@ -271,7 +307,7 @@ func retryAfterDelay(headers http.Header) time.Duration {
 
 func (c *Client) getCollection(ctx context.Context, path string, target interface{}) error {
 	data, code, headers, err := c.requestWithHeaders(ctx, "GET", path, nil, map[string]string{"Prefer": "respond-async"})
-	if err != nil && code != http.StatusAccepted {
+	if err != nil && (code != http.StatusAccepted || IsPCEUnavailable(err)) {
 		return err
 	}
 
@@ -287,6 +323,12 @@ func (c *Client) getCollection(ctx context.Context, path string, target interfac
 		delay := retryAfterDelay(headers)
 		for {
 			jobData, jobCode, jobHeaders, jobErr := c.requestWithHeaders(ctx, "GET", jobPath, nil, nil)
+			if IsPCEUnavailable(jobErr) {
+				return jobErr
+			}
+			if reportConnectivity(ctx) && jobCode >= 400 && jobCode < 500 && jobCode != http.StatusTooManyRequests {
+				return fmt.Errorf("PCE collection status check failed (HTTP %d)", jobCode)
+			}
 			if jobErr == nil && jobCode == http.StatusOK {
 				var job AsyncJobStatus
 				if err := json.Unmarshal(jobData, &job); err != nil {
@@ -427,6 +469,7 @@ func parseTrafficFlowRow(row map[string]interface{}, rowIndex int, blockedOnly b
 }
 
 type trafficDownloadTracker struct {
+	readErr         error // non-EOF error from the response body, not from JSON decoding
 	reader          io.Reader
 	logFn           func(string)
 	bytesRead       int64
@@ -452,6 +495,7 @@ func (t *trafficDownloadTracker) Read(buffer []byte) (int, error) {
 	if err != nil && err != io.EOF {
 		// Distinguish a broken response stream (including HTTP/2 resets) from
 		// a decoder rejecting a well-delivered but malformed result.
+		t.readErr = err
 		err = &trafficBodyReadError{err}
 	}
 	t.bytesRead += int64(read)
@@ -549,6 +593,9 @@ func (c *Client) downloadTrafficFlows(ctx context.Context, path string, blockedO
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
+	if outage := gatewayUnavailable(ctx, resp.StatusCode); outage != nil {
+		return nil, resp.StatusCode, outage
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		if logFn != nil {
 			logFn(fmt.Sprintf("PCE query result download failed: %s error=rate limit hit.", formatTrafficDownloadCounts(0, 0)))
@@ -563,6 +610,11 @@ func (c *Client) downloadTrafficFlows(ctx context.Context, path string, blockedO
 	}
 	tracker := newTrafficDownloadTracker(resp.Body, logFn)
 	flows, err := decodeTrafficFlowResponse(tracker, blockedOnly, availableHint...)
+	if err != nil && tracker.readErr != nil && reportConnectivity(ctx) {
+		if cause := transportFailure(ctx, tracker.readErr, true); IsPCEUnavailable(cause) {
+			err = cause
+		}
+	}
 	tracker.finish(err)
 	return flows, resp.StatusCode, err
 }
@@ -662,6 +714,19 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 	var queryUUID string
 	for attempt := 1; attempt <= maxCreateAttempts; attempt++ {
 		data, code, headers, err := c.requestWithHeaders(ctx, "POST", "traffic_flows/async_queries", req, nil)
+		if IsPCEUnavailable(err) {
+			// The job may already exist if just the body of its acknowledgement
+			// broke. Reuse it when a trusted Location identifies it.
+			if (code == http.StatusCreated || code == http.StatusAccepted || code == http.StatusOK) && headers.Get("Location") != "" {
+				id, idErr := c.createdTrafficQueryID(nil, headers.Get("Location"), req.QueryName)
+				if idErr != nil {
+					return nil, fmt.Errorf("%w (HTTP %d): %v", ErrUnusableQueryResponse, code, idErr)
+				}
+				queryUUID = id
+				break
+			}
+			return nil, err
+		}
 		if code >= 200 && code < 300 {
 			if code != http.StatusOK && code != http.StatusCreated && code != http.StatusAccepted {
 				return nil, fmt.Errorf("%w: unexpected HTTP %d on query submission; not resubmitting this window", ErrUnusableQueryResponse, code)

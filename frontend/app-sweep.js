@@ -244,7 +244,19 @@ function makeSweepPicker($, onChange) {
     let timer, polling = false, epoch = 0, reachable = false;
     let preview = null, previewRequest = null, previewGeneration = 0;
     const resuming = () => $('sweepMode').value === 'resume';
-    const statusNames = {idle:'No sweep running', discovering:'Discovering application labels', running:'Sweep in progress', cancelling:'Stopping sweep…', complete:'Sweep complete', partial:'Sweep finished with incomplete coverage', failed:'Sweep failed', cancelled:'Sweep stopped'};
+    const statusNames = {idle:'No sweep running', discovering:'Discovering application labels', running:'Sweep in progress', waiting_for_pce:'Waiting for PCE connection', cancelling:'Stopping sweep…', complete:'Sweep complete', partial:'Sweep finished with incomplete coverage', failed:'Sweep failed', cancelled:'Sweep stopped'};
+    function pceWaitNotice(reply) {
+        if (!reply.running || reply.status !== 'waiting_for_pce') return '';
+        const localTime = stamp => Number.isFinite(Date.parse(stamp)) ? new Date(stamp).toLocaleTimeString() : '';
+        const since = localTime(reply.pce_wait_since), next = localTime(reply.pce_retry_at);
+        return [
+            reply.output_dir ? 'Keep the extractor running. It will retry the interrupted query window in this output folder without copying saved data again.' :
+                'Keep the extractor running. It will retry sweep setup automatically; no need to start another sweep.',
+            reply.pce_wait_reason || '',
+            since ? 'Waiting since ' + since + '.' : '',
+            next ? 'Next attempt: ' + next + '.' : 'Retrying the PCE connection…',
+        ].filter(Boolean).join(' ');
+    }
     function show(id, text) {
         const node = $(id);
         node.textContent = text || '';
@@ -311,7 +323,7 @@ function makeSweepPicker($, onChange) {
         }
     }
     function updateControls() {
-        const active = !!state?.running || ['discovering','running','cancelling'].includes(state?.status);
+        const active = !!state?.running || ['discovering','running','waiting_for_pce','cancelling'].includes(state?.status);
         const resume = resuming();
         $('startBtn').disabled = pending || !reachable || active || !$('profile').value ||
             !SweepView.concurrency($('concurrency').value) || (resume ? !reviewed() :
@@ -374,7 +386,7 @@ function makeSweepPicker($, onChange) {
             list.appendChild(item);
         }
         $('activeQueryStatus').hidden = !reply.running;
-        $('activeQueryCount').textContent = reply.running ? 'Active directions: ' + queries.length + (limit ? ' of ' + limit + ' slots' : '') : '';
+        $('activeQueryCount').textContent = reply.running ? (reply.status === 'waiting_for_pce' ? 'Assigned directions: ' : 'Active directions: ') + queries.length + (limit ? ' of ' + limit + ' slots' : '') : '';
     }
     function accept(reply, cursor) {
         const previousRun = state?.run_id;
@@ -386,6 +398,7 @@ function makeSweepPicker($, onChange) {
         show('connectionNotice', '');
         const hasRun = !!reply.run_id || (reply.status && reply.status !== 'idle');
         $('statusLabel').textContent = statusNames[reply.status] || 'No sweep running';
+        show('pceWaitNotice', pceWaitNotice(reply));
         $('runProgress').hidden = !hasRun;
         const limit = SweepView.concurrency(reply.concurrency);
         if (reply.running && limit) $('concurrency').value = String(limit);
@@ -407,7 +420,7 @@ function makeSweepPicker($, onChange) {
         if (!total && reply.running) progress.removeAttribute('value'); else progress.value = reply.directions_done || 0;
         $('windowCounts').textContent = 'Query windows: ' + (reply.complete_windows || 0).toLocaleString() + ' complete · ' +
             (reply.capped_windows || 0).toLocaleString() + ' capped · ' + (reply.missing_windows || 0).toLocaleString() + ' missing';
-        $('runMessage').textContent = reply.message || '';
+        show('runMessage', reply.status === 'waiting_for_pce' ? '' : reply.message);
         $('partialNotice').hidden = !(reply.capped_windows || reply.missing_windows || ['partial','failed','cancelled'].includes(reply.status));
         show('cleanupNotice', reply.cleanup_warnings ? 'File cleanup warnings: ' + reply.cleanup_warnings + (reply.last_cleanup_warning ? ' · ' + reply.last_cleanup_warning : '') : '');
         $('outputFolder').textContent = reply.output_dir ? 'Output folder: ' + reply.output_dir : '';
@@ -428,6 +441,8 @@ function makeSweepPicker($, onChange) {
             if (version === epoch) {
                 reachable = false; updateControls();
                 $('activeQueryStatus').hidden = true;
+                show('pceWaitNotice', '');
+                $('statusLabel').textContent = 'Checking sweep status…';
                 show('connectionNotice', 'Cannot reach the local extractor. The sweep may still be running. Reconnecting…');
             }
         } finally {

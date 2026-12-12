@@ -91,8 +91,14 @@ func (c *Client) awaitTrafficJob(ctx context.Context, path string, logFn func(st
 		}
 		c.trafficStats.polls.Add(1)
 		data, code, headers, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, nil)
+		if IsPCEUnavailable(err) {
+			return AsyncQueryStatus{}, err
+		}
 		if code == http.StatusUnauthorized || code == http.StatusForbidden {
 			return AsyncQueryStatus{}, fmt.Errorf("%w on status check (HTTP %d)", ErrTrafficAccessDenied, code)
+		}
+		if reportConnectivity(ctx) && code >= 400 && code < 500 && code != http.StatusTooManyRequests {
+			return AsyncQueryStatus{}, fmt.Errorf("PCE query status check failed (HTTP %d)", code)
 		}
 		now := time.Now()
 		state := ""
@@ -176,6 +182,9 @@ func (c *Client) downloadExistingTrafficJob(ctx context.Context, path string, bl
 		// A fresh decoder and fresh slice per GET; no data from a failed
 		// attempt is returned or merged with the fully validated download.
 		rows, code, err := c.downloadTrafficFlows(ctx, path, blockedOnly, logFn, available)
+		if IsPCEUnavailable(err) {
+			return nil, code, err
+		}
 		if ctx.Err() != nil && (err != nil || code != http.StatusOK) {
 			return nil, code, ctx.Err()
 		}

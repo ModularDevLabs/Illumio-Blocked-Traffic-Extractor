@@ -98,6 +98,10 @@ func runSweepDirection(ctx context.Context, app illumio.Label, direction string,
 }
 
 func runFilteredSweepDirection(ctx context.Context, app illumio.Label, direction string, start, endExclusive time.Time, filters sweepExclusions, fetch trafficChunkFetcher, onWindow func(ExtractionWindow, []illumio.TrafficFlow) error, logFn func(string)) error {
+	return runFilteredSweepDirectionWithGate(ctx, nil, app, direction, start, endExclusive, filters, fetch, onWindow, logFn)
+}
+
+func runFilteredSweepDirectionWithGate(ctx context.Context, gate *sweepOutage, app illumio.Label, direction string, start, endExclusive time.Time, filters sweepExclusions, fetch trafficChunkFetcher, onWindow func(ExtractionWindow, []illumio.TrafficFlow) error, logFn func(string)) error {
 	req, err := sweepRequest(app, direction)
 	if err != nil {
 		return err
@@ -153,9 +157,7 @@ func runFilteredSweepDirection(ctx context.Context, app illumio.Label, direction
 		w := ExtractionWindow{Start: s, EndExclusive: e}
 		log("%s %s: querying %s to %s", app.Value, direction, q.StartDate, q.EndDate)
 		for attempt := 1; ; attempt++ {
-			queryCtx, cancel := context.WithTimeout(ctx, maxChunkQueryTime)
-			rows, err := fetch(queryCtx, q, logFn)
-			cancel()
+			rows, err := gate.fetch(ctx, app.Value+" "+direction, q, fetch, logFn)
 			if err == nil {
 				return emit(w, rows)
 			}
