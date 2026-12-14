@@ -142,6 +142,10 @@
                     <label class="field mt-3">Previous sweep folder on this computer
                         <input id="resumeFrom" type="text" placeholder="Full path to the previous sweep folder" autocomplete="off" spellcheck="false">
                     </label>
+                    <label class="field mt-3">Output location for resumed results (optional)
+                        <input id="resumeOutput" type="text" placeholder="Existing folder on a drive with enough free space" autocomplete="off" spellcheck="false" aria-describedby="resumeOutputHelp">
+                    </label>
+                    <p id="resumeOutputHelp" class="muted text-sm">Leave blank to create a new folder next to the original. To use another drive, enter an existing absolute folder path outside any saved sweep.</p>
                     <div class="controls mt-3">
                         <button type="button" id="previewResume" class="action" disabled>Preview saved sweep</button>
                         <span id="previewStatus" class="muted text-sm" role="status"></span>
@@ -150,6 +154,7 @@
                         <h4 class="font-semibold">Scope to resume</h4>
                         <p id="resumeScope" class="mt-2 text-sm"></p>
                         <p id="resumeFilters" class="path text-sm"></p>
+                        <p id="resumeTarget" class="path text-sm"></p>
                         <p id="resumeCounts" class="mt-2 text-sm"></p>
                         <p id="resumeWarnings" class="notice path mt-2 text-sm" hidden></p>
                         <div id="legacyConfirmation" class="notice mt-2 text-sm" hidden>
@@ -157,7 +162,7 @@
                             <label><input type="checkbox" id="confirmLegacy"> I confirm that this folder came from the PCE and organization shown above, and the original sweep has stopped.</label>
                         </div>
                     </section>
-                    <p class="muted mt-2 text-sm">Resume keeps the original UTC dates, application list and exclusions. It writes to a new folder alongside the original. Keep the whole original folder intact; allow space for another copy of its saved results plus the remaining traffic.</p>
+                    <p class="muted mt-2 text-sm">Resume keeps the original UTC dates, application list and exclusions. Keep the whole original folder intact; the chosen output drive needs space for a copy of verified results, working files and remaining traffic.</p>
                 </fieldset>
                 <fieldset id="freshFields" class="sweep-fields mt-4">
                     <label class="field">End date (UTC, inclusive)
@@ -243,6 +248,21 @@
             <button id="cancelBtn" class="action mt-3" type="button" hidden>Stop sweep and keep results</button>
         </section>
 
+        <section class="panel rounded-2xl border p-5" data-auto-collapsible="compare" data-collapse-title="Compare saved sweeps">
+            <h2 class="text-xl font-bold">Compare saved sweeps</h2>
+            <p class="mt-2 text-sm muted">After a stopped or failed sweep, compare the folders before choosing a resume source. This reads saved files only: no PCE connection, copies, or deletions. Verification can take time for large CSVs.</p>
+            <form id="compareForm" class="mt-3">
+                <label class="field">Run folder or parent containing the run folders
+                    <input id="comparePath" type="text" required autocomplete="off" spellcheck="false" placeholder="Full path on this computer">
+                </label>
+                <div class="controls mt-3">
+                    <button id="compareBtn" type="submit" class="action">Compare folders (read-only)</button>
+                    <button id="cancelCompare" type="button" class="action" hidden>Cancel comparison</button>
+                    <span id="compareStatus" class="muted text-sm" role="status"></span>
+                </div>
+            </form>
+            <pre id="compareReport" class="mt-3 text-sm" style="white-space:pre-wrap;overflow-wrap:anywhere" hidden></pre>
+        </section>
         <section class="panel rounded-2xl border p-5" data-auto-collapsible="results" data-collapse-title="Saved results">
             <h2 class="text-xl font-bold">Saved results</h2>
             <p class="mt-2 text-sm">Send the application owner their <strong>app report</strong>. It combines both directions; filter <strong>Direction</strong> and <strong>Peer Application</strong> in Excel to see what calls the app and what it calls. Choose <strong>Source and destination for each app</strong> during setup to get these files sooner.</p>
@@ -262,5 +282,6 @@
     <script src="/assets/collapsible.js"></script>
     <script src="/assets/app-version.js"></script>
     <script src="/assets/app-sweep.js"></script>
+    <script src="/assets/sweep-compare.js"></script>
 </body>
 </html>

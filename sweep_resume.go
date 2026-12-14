@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -139,14 +142,15 @@ func verifySweepResumePlan(src *sweepResumeInput, live []illumio.Label, filters 
 type sweepResumeRequest struct {
 	Profile       string `json:"profile_name"`
 	From          string `json:"resume_from"`
+	OutputParent  string `json:"output_parent,omitempty"`
 	Token         string `json:"resume_token"`
 	ConfirmLegacy bool   `json:"confirm_legacy"`
 	Concurrency   int    `json:"concurrency"`
 }
 
-func sweepPreviewToken(src *sweepResumeInput, cfg Config) string {
+func sweepPreviewToken(src *sweepResumeInput, cfg Config, output string) string {
 	mac := hmac.New(sha256.New, []byte(sweepExclusionCatalogKey(cfg)))
-	b, _ := json.Marshal([2]string{src.root.Name(), src.ManifestHash})
+	b, _ := json.Marshal([3]string{src.root.Name(), src.ManifestHash, output})
 	mac.Write(b)
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -187,7 +191,18 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 			writeJSONError(w, 400, err.Error())
 			return
 		}
-		token := sweepPreviewToken(src, cfg)
+		dest, err := openResumeParent(r.Context(), src.root, input.OutputParent)
+		if err != nil {
+			writeJSONError(w, 400, "Could not use the resume output location: "+err.Error())
+			return
+		}
+		defer func() {
+			if owned {
+				dest.Close()
+			}
+		}()
+		req.Folder, req.resumeParent = dest.Name(), dest
+		token := sweepPreviewToken(src, cfg, req.Folder)
 		if preview {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -195,12 +210,12 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 				"start_date": src.Start.UTC().Format(time.DateOnly), "end_date": src.End.UTC().AddDate(0, 0, -1).Format(time.DateOnly),
 				"apps_total": len(src.Apps), "directions_total": len(src.Directions), "reusable_directions": src.Candidates, "include_detail": req.Detail,
 				"exclude_src": describeSweepExclusions(req.ExcludeSrc, req.ExcludeSrcObjects), "exclude_dst": describeSweepExclusions(req.ExcludeDst, req.ExcludeDstObjects),
-				"source_dir": src.root.Name(), "status": src.Status,
+				"source_dir": src.root.Name(), "output_parent": req.Folder, "status": src.Status,
 			})
 			return
 		}
 		if !hmac.Equal([]byte(token), []byte(input.Token)) {
-			writeJSONError(w, 409, "the folder, manifest or saved connection changed; preview the stopped sweep again")
+			writeJSONError(w, 409, "the source, output location, manifest or saved connection changed; preview the stopped sweep again")
 			return
 		}
 		if src.Resume == nil && !input.ConfirmLegacy {
@@ -209,6 +224,154 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 		}
 		if m.launch(w, req, cfg, src.Start.UTC(), src.End.UTC(), src) {
 			owned = false
+		}
+	}
+}
+
+// Resolve symlinks/junctions before pinning the output parent. Preview opens
+// existing directories read-only; no space-consuming test files are created.
+func openResumeParent(ctx context.Context, source *os.Root, raw string) (*os.Root, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		name = filepath.Dir(source.Name())
+	}
+	if !filepath.IsAbs(name) {
+		return nil, errors.New("choose an existing absolute output folder")
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(name))
+	if err != nil {
+		return nil, err
+	}
+	dest, err := openExistingRoot(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateResumeParent(ctx, source, dest); err != nil {
+		dest.Close()
+		return nil, err
+	}
+	return dest, nil
+}
+
+func validateResumeParent(ctx context.Context, source, dest *os.Root) error {
+	srcID, err := source.Stat(".")
+	if err != nil {
+		return err
+	}
+	destID, err := dest.Stat(".")
+	if err != nil {
+		return err
+	}
+	path, err := filepath.EvalSymlinks(dest.Name())
+	if err != nil {
+		return err
+	}
+	for first := true; ; first = false {
+		id, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if first && !os.SameFile(id, destID) {
+			return errors.New("output location changed since it was selected; preview again")
+		}
+		if os.SameFile(id, srcID) {
+			return errors.New("choose an output location outside the original sweep folder")
+		}
+		// Never hide a new run inside another run, even if its directory is
+		// reached through an alternate path or an ordinary subdirectory.
+		_, err = os.Lstat(filepath.Join(path, sweepCoverageName))
+		if err == nil {
+			return errors.New("choose an output location outside saved sweep folders")
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		up := filepath.Dir(path)
+		if path == up {
+			break
+		}
+		path = up
+	}
+	// The normal sibling case can prove the destination is a real ancestor.
+	// Don't scan the old directory (potentially thousands of checkpoint files).
+	srcPath, err := filepath.EvalSymlinks(source.Name())
+	if err != nil {
+		return err
+	}
+	for current := srcPath; ; {
+		id, err := os.Stat(current)
+		if err != nil {
+			return err
+		}
+		if current == srcPath && !os.SameFile(id, srcID) {
+			return errors.New("original folder changed since it was selected; preview again")
+		}
+		if os.SameFile(id, destID) {
+			return nil
+		}
+		up := filepath.Dir(current)
+		if up == current {
+			break
+		}
+		current = up
+	}
+	// A bind mount or mapped share can expose a *descendant* as a separate
+	// filesystem root, hiding its real ancestors. For a custom destination,
+	// check directory identities in the source, not just path prefixes. Do not
+	// follow symlinks, inspect traffic files, or leave the selected source.
+	return checkResumeDirectoryTree(ctx, source, []os.FileInfo{srcID}, destID)
+}
+
+func checkResumeDirectoryTree(ctx context.Context, dir *os.Root, ancestors []os.FileInfo, dest os.FileInfo) error {
+	stream, err := dir.Open(".")
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := stream.ReadDir(256)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			id, err := dir.Lstat(entry.Name())
+			if err != nil {
+				return err
+			}
+			if !id.IsDir() {
+				return errors.New("original directory tree changed; stop its writer and preview again")
+			}
+			if os.SameFile(dest, id) {
+				return errors.New("output location aliases a directory inside the original sweep")
+			}
+			if slices.ContainsFunc(ancestors, func(parent os.FileInfo) bool { return os.SameFile(parent, id) }) {
+				return errors.New("cannot verify output location against a directory cycle in the source")
+			}
+			child, err := dir.OpenRoot(entry.Name())
+			if err != nil {
+				return err
+			}
+			actual, err := child.Stat(".")
+			if err == nil {
+				if !os.SameFile(id, actual) {
+					err = errors.New("original directory tree changed; preview again")
+				} else {
+					err = checkResumeDirectoryTree(ctx, child, append(ancestors, id), dest)
+				}
+			}
+			child.Close()
+			if err != nil {
+				return err
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
 	}
 }

@@ -795,6 +795,7 @@ func main() {
 	openBrowser := flag.Bool("open-browser", defaultOpenBrowser, "Automatically open the local web UI in a browser")
 	runTemplate := flag.String("run-template", "", "Run a saved report template by name or ID, then exit")
 	schedulerOnly := flag.Bool("scheduler-only", false, "Run scheduled templates without starting the web UI")
+	inspectPath := flag.String("inspect-app-sweeps", "", "Compare saved App Dependencies coverage offline; choose one run folder or its parent")
 	var previousSweep string
 	flag.Func("combine-app-sweep", "Create per-app CSVs from an existing sweep folder, offline, then exit", func(value string) error {
 		if strings.TrimSpace(value) == "" {
@@ -804,6 +805,18 @@ func main() {
 		return nil
 	})
 	flag.Parse()
+	if *inspectPath != "" {
+		if previousSweep != "" || *schedulerOnly || *runTemplate != "" {
+			log.Fatal("--inspect-app-sweeps is a standalone, read-only operation")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		err := reportSweepCoverage(ctx, *inspectPath, func(line string) { fmt.Println(line) })
+		stop()
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if previousSweep != "" {
 		if *schedulerOnly || *runTemplate != "" {
 			log.Fatal("--combine-app-sweep cannot be used with scheduler or template modes")

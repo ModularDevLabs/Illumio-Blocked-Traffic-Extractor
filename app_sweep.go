@@ -22,6 +22,7 @@ import (
 )
 
 type appSweepRequest struct {
+	resumeParent          *os.Root              // owned by the worker after a successful launch
 	Profile               string                `json:"profile_name"`
 	EndDate               string                `json:"end_date"`
 	Folder                string                `json:"save_path"`
@@ -93,6 +94,7 @@ type appSweepStatus struct {
 type appSweepManager struct {
 	parent       context.Context
 	mu           sync.Mutex
+	inspecting   bool
 	status       appSweepStatus
 	cancel       context.CancelFunc
 	done         chan struct{}
@@ -114,6 +116,10 @@ func sweepDates(raw string, now time.Time) (time.Time, time.Time, error) {
 }
 
 func (m *appSweepManager) register(mux *http.ServeMux) {
+	mux.HandleFunc("/api/app-sweep/inspect", m.inspectHandler)
+	mux.HandleFunc("/assets/sweep-compare.js", func(w http.ResponseWriter, r *http.Request) {
+		serveEmbeddedAsset(w, r, "frontend/sweep-compare.js", "text/javascript; charset=utf-8")
+	})
 	mux.HandleFunc("/assets/app-sweep.js", func(w http.ResponseWriter, r *http.Request) {
 		serveEmbeddedAsset(w, r, "frontend/app-sweep.js", "text/javascript; charset=utf-8")
 	})
@@ -239,6 +245,12 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 func (m *appSweepManager) launch(w http.ResponseWriter, req appSweepRequest, cfg Config, start, end time.Time, src *sweepResumeInput) bool {
 	state.Mu.Lock()
 	m.mu.Lock()
+	if m.inspecting {
+		m.mu.Unlock()
+		state.Mu.Unlock()
+		writeJSONError(w, 409, "wait for the read-only sweep comparison to finish or cancel it before starting a sweep")
+		return false
+	}
 	if state.CancelFunc != nil || state.SweepActive || m.cancel != nil {
 		m.mu.Unlock()
 		state.Mu.Unlock()
@@ -448,6 +460,9 @@ func (m *appSweepManager) download(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepRequest, start, end time.Time, src *sweepResumeInput) (string, string) {
+	if req.resumeParent != nil {
+		defer req.resumeParent.Close()
+	}
 	client := illumio.NewClient(cfg.PCEURL, cfg.OrgID, cfg.APIKey, cfg.APISecret)
 	gate := newSweepOutage(5*time.Second, time.Minute, m.reportOutage)
 	var dims []string
@@ -506,8 +521,20 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 	if len(apps) == 0 {
 		return "failed", "All discovered applications are excluded on both sides. No traffic queries were submitted."
 	}
-	a, err := newSweepArtifacts(req.Folder, apps, start, end, req.Detail, dims...)
+	var a *sweepArtifacts
+	if req.resumeParent != nil {
+		// Fail closed if a drive was remapped or a directory was renamed
+		// while discovery or the PCE connection was waiting.
+		if err = validateResumeParent(ctx, src.root, req.resumeParent); err == nil {
+			a, err = newSweepArtifactsIn(req.resumeParent, apps, start, end, req.Detail, dims...)
+		}
+	} else {
+		a, err = newSweepArtifacts(req.Folder, apps, start, end, req.Detail, dims...)
+	}
 	if err != nil {
+		if isSweepDiskFull(err) {
+			return "failed", "Output disk full while setting up the sweep. No traffic queries ran. Free space or use another output drive; if resuming, select the original saved folder again."
+		}
 		return "failed", "Could not create sweep output: " + err.Error()
 	}
 	defer a.Close()
@@ -525,6 +552,9 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		}
 	}
 	if err := a.writeRunManifest("in progress", "", true); err != nil {
+		if isSweepDiskFull(err) {
+			return "failed", "Output disk full before the sweep settings could be saved. No traffic queries ran. Free space or use another output drive; if resuming, select the original saved folder again."
+		}
 		return "failed", "Could not record sweep settings: " + err.Error()
 	}
 	// Duplicate the pinned run directory; do not resolve a user-space path
@@ -574,6 +604,9 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 			if err != nil {
 				if ctx.Err() != nil {
 					return "cancelled", "Stopped during resume preparation. The original folder is unchanged."
+				}
+				if isSweepDiskFull(err) {
+					return "failed", "Output disk full while copying saved results. No new traffic queries ran. Keep the original folder: " + src.root.Name() + ". Free space or select another output drive; resume from the original, not the incomplete copy."
 				}
 				return "failed", "Could not import saved results for " + app.Value + ": " + err.Error() + ". The original folder is unchanged."
 			}
@@ -681,6 +714,12 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				break
 			}
 		}
+		// A peer may already have hit ENOSPC. Do not expand our committed
+		// archives into another large CSV merely to finalize the cancellation.
+		if diskErr := context.Cause(ctx); isSweepDiskFull(diskErr) {
+			w.abort()
+			return diskErr
+		}
 		if sinkErr != nil {
 			w.abort()
 			return fmt.Errorf("saving %s (%s): %w", app.Value, direction, sinkErr)
@@ -717,15 +756,27 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 	})
 	// After an interruption, make one-sided observations shareable too. Apps
 	// never queried get no file; a missing direction must not imply no traffic.
+	if isSweepDiskFull(runErr) {
+		// Each committed window is already on disk. Retrying merges for
+		// every app on this same full volume cannot improve recoverability.
+		return "failed", sweepDiskFullMessage(a.Dir)
+	}
 	var salvageErr error
 	if runErr != nil {
 		for i := range apps {
-			if err := publishApp(i, false); err != nil && salvageErr == nil {
+			err := publishApp(i, false)
+			if isSweepDiskFull(err) {
+				return "failed", sweepDiskFullMessage(a.Dir)
+			}
+			if err != nil && salvageErr == nil {
 				salvageErr = err
 			}
 		}
 	}
 	summary, e := a.finishRun()
+	if isSweepDiskFull(e) {
+		return "failed", sweepDiskFullMessage(a.Dir)
+	}
 	result := "complete"
 	switch {
 	case e != nil || salvageErr != nil:

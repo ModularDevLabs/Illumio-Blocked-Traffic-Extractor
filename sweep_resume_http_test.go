@@ -160,6 +160,7 @@ func TestResumeHTTPAfterProcessKilled(t *testing.T) {
 		Confirm bool   `json:"legacy_confirmation_required"`
 		Detail  bool   `json:"include_detail"`
 		Start   string `json:"start_date"`
+		Parent  string `json:"output_parent"`
 	}
 	if err := json.Unmarshal(resp.Body.Bytes(), &preview); err != nil || resp.Code != 200 || preview.Token == "" || preview.Confirm || !preview.Detail || preview.Start != "2025-01-01" {
 		t.Fatalf("invalid preview: %s", resp.Body)
@@ -167,6 +168,23 @@ func TestResumeHTTPAfterProcessKilled(t *testing.T) {
 	in["resume_token"] = "wrong"
 	if res := post("", in); res.Code != 409 {
 		t.Fatal(res.Code, res.Body)
+	}
+	in["resume_token"] = preview.Token
+	alternate := t.TempDir()
+	resolvedAlternate, err := filepath.EvalSymlinks(alternate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in["output_parent"] = alternate
+	if res := post("", in); res.Code != 409 {
+		t.Fatalf("accepted different output folder without review: %d %s", res.Code, res.Body)
+	}
+	resp = post("/preview", in)
+	if err := json.Unmarshal(resp.Body.Bytes(), &preview); err != nil || resp.Code != 200 || preview.Parent != resolvedAlternate {
+		t.Fatalf("alternate output not confirmed: %d %s", resp.Code, resp.Body)
+	}
+	if files, err := os.ReadDir(alternate); err != nil || len(files) != 0 {
+		t.Fatal("preview created files", files, err)
 	}
 	in["resume_token"] = preview.Token
 	if res := post("", in); res.Code != 202 {
@@ -178,7 +196,7 @@ func TestResumeHTTPAfterProcessKilled(t *testing.T) {
 		t.Fatal("resume timed out")
 	}
 	s := m.snapshot("", 0)
-	if s.Status != "complete" || s.ReusedWindows != 1 || s.AppsDone != 1 || s.AppsTotal != 1 || s.OutputDir == from || filepath.Dir(s.OutputDir) != parent {
+	if s.Status != "complete" || s.ReusedWindows != 1 || s.AppsDone != 1 || s.AppsTotal != 1 || s.OutputDir == from || filepath.Dir(s.OutputDir) != resolvedAlternate {
 		t.Fatalf("%+v", s)
 	}
 	mu.Lock()

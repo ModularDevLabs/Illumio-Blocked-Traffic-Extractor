@@ -80,6 +80,11 @@ func openSweepResume(dir string) (*sweepResumeInput, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openSweepResumeRoot(root)
+}
+
+// Takes ownership of an already pinned run directory, including on error.
+func openSweepResumeRoot(root *os.Root) (*sweepResumeInput, error) {
 	r := &sweepResumeInput{root: root, shape: &sweepArtifacts{byName: map[string]int{}}}
 	ok := false
 	defer func() {
@@ -94,6 +99,9 @@ func openSweepResume(dir string) (*sweepResumeInput, error) {
 	r.ManifestHash = hex.EncodeToString(hash.Sum(nil))
 	if !r.Start.Equal(r.Start.UTC().Truncate(24*time.Hour)) || !r.End.Equal(r.Start.Add(sweepMaxWindow)) {
 		return nil, errors.New("expected the original 30 complete UTC dates in sweep-coverage.json")
+	}
+	if err := r.normalizeFailedSweepHandoffs(); err != nil {
+		return nil, err
 	}
 	if err := r.configureSavedInventory(r.shape, true); err != nil {
 		return nil, err

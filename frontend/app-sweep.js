@@ -282,18 +282,19 @@ function makeSweepPicker($, onChange) {
     }
     function reviewed() {
         return preview && preview.profile === $('profile').value && preview.folder === $('resumeFrom').value.trim() &&
+            preview.output === $('resumeOutput').value.trim() &&
             (!preview.legacy || $('confirmLegacy').checked);
     }
     async function previewSavedSweep() {
         if ($('previewResume').disabled || !resuming()) return;
         forgetPreview();
-        const version = previewGeneration, profile = $('profile').value, folder = $('resumeFrom').value.trim();
+        const version = previewGeneration, profile = $('profile').value, folder = $('resumeFrom').value.trim(), output = $('resumeOutput').value.trim();
         const controller = new AbortController(); previewRequest = controller; updateControls();
         const timeout = setTimeout(() => controller.abort(), 15 * 60 * 1000);
         show('actionNotice', ''); show('previewStatus', 'Checking the saved sweep…');
         try {
             const res = await fetch('/api/app-sweep/resume/preview', {method:'POST', headers:{'Content-Type':'application/json'},
-                cache:'no-store', signal:controller.signal, body:JSON.stringify({profile_name:profile, resume_from:folder})});
+                cache:'no-store', signal:controller.signal, body:JSON.stringify({profile_name:profile, resume_from:folder, ...(output && {output_parent:output})})});
             const data = await res.json().catch(() => null);
             if (version !== previewGeneration) return;
             if (!res.ok) throw new Error(data?.error || 'The local extractor returned HTTP ' + res.status + '.');
@@ -309,11 +310,13 @@ function makeSweepPicker($, onChange) {
             $('resumeScope').textContent = target + ' · ' + data.start_date + ' through ' + data.end_date + ' UTC' +
                 (typeof data.include_detail === 'boolean' ? ' · ' + (data.include_detail ? 'Detailed traffic CSVs' : 'Dependency summaries') : '');
             $('resumeFilters').textContent = 'Excluded sources: ' + (data.exclude_src || 'none') + ' · Excluded destinations: ' + (data.exclude_dst || 'none');
+            if (output && !data.output_parent) throw new Error('The extractor did not confirm the selected output location.');
+            $('resumeTarget').textContent = data.output_parent ? 'New results will be written in a new folder under: ' + data.output_parent : 'New results will be saved alongside the original sweep.';
             $('resumeCounts').textContent = data.apps_total.toLocaleString() + ' applications · ' + data.reusable_directions.toLocaleString() +
                 ' of ' + data.directions_total.toLocaleString() + ' directions are candidates for reuse. Files are validated on resume; unfinished work still needs to be queried.';
             show('resumeWarnings', Array.isArray(data.warnings) ? data.warnings.filter(s=>typeof s === 'string').join(' ') : '');
             $('legacyConfirmation').hidden = !data.legacy_confirmation_required;
-            preview = {profile,folder,token:data.resume_token,legacy:data.legacy_confirmation_required};
+            preview = {profile,folder,output,token:data.resume_token,legacy:data.legacy_confirmation_required};
             $('resumePreview').hidden = false; show('previewStatus','Preview ready.');
         } catch (err) {
             if (version === previewGeneration) show('previewStatus', 'Could not preview this sweep: ' + (err.name === 'AbortError' ? 'timed out checking the saved files.' : err.message));
@@ -486,6 +489,7 @@ function makeSweepPicker($, onChange) {
     $('detail').addEventListener('change', updateControls);
     $('sweepMode').addEventListener('change', () => { forgetPreview(); show('actionNotice',''); updateControls(); });
     $('resumeFrom').addEventListener('input', () => { forgetPreview(); updateControls(); });
+    $('resumeOutput').addEventListener('input', () => { forgetPreview(); updateControls(); });
     $('previewResume').addEventListener('click', previewSavedSweep);
     $('confirmLegacy').addEventListener('change', updateControls);
     $('profile').addEventListener('change', () => {
@@ -504,6 +508,7 @@ function makeSweepPicker($, onChange) {
         if (resuming()) {
             if (!reviewed()) return;
             const body = {profile_name:preview.profile,resume_from:preview.folder,resume_token:preview.token,
+                ...(preview.output && {output_parent:preview.output}),
                 confirm_legacy:preview.legacy && $('confirmLegacy').checked,concurrency:SweepView.concurrency($('concurrency').value)};
             forgetPreview();
             action('resume',body); return;

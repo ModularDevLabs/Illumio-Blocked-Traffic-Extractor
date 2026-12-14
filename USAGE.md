@@ -94,12 +94,29 @@ Leave the extractor running. **Waiting for PCE connection** means new query wind
 
 **Cannot reach the local extractor** is a different message: the browser cannot read the local process's status. Reopen the page to check on the existing run. If the executable exited or the machine restarted, use the manual resume instructions below.
 
-#### Resume a sweep after a stop or restart (including RC8 and RC9)
+#### Find the best recovery folder after a full disk (RC11)
+
+Stop any extractor still writing there and keep the **entire** set of run folders. Do not rank by last modification time, file size, row counts, or a final CSV's name. Do not rename pending files to CSV, mix files from different runs, or delete a checkpoint to make room.
+
+1. Open **App Dependencies → Compare saved sweeps**. Paste the parent folder containing the `app-dependencies-…` folders (or one specific run), then click **Compare folders (read-only)**. No saved profile or PCE connection is needed. The comparison streams through the files; reading hundreds of GB can take time. **Cancel comparison** stops the inspection without changing files.
+2. Look for **Coverage leader for this plan**. It covers the verified time found in the other comparable folders at the same or higher quality for each app and direction. A leader may still be incomplete. **COMPLETE QUERY COVERAGE** means all planned intervals are verified and none are capped. A five-minute window with partial rows never outranks fully covered time; a verified zero-row query counts as covered. For RC8 you must independently confirm the original PCE and organization.
+3. If different folders each contain unique coverage, there is **no single leader**. Keep them all. The report names the eligible folder(s) with the most verified time as a practical single-source restart, not a merged data set. Missing windows are queried again. Ties on time coverage do not guarantee identical rows. If a folder could not be verified, don't assume another folder contains its data.
+4. Free space **outside** these run folders, or use an existing folder on a different drive. Allow space for a separate copy of verified data, uncompressed CSV assembly, and remaining traffic; lowering concurrency can reduce peak working space. Use **Resume a previous sweep** as described below. If the disk filled during the initial copy before any new traffic queries ran, use its original source, not the incomplete copy.
+
+For a fully offline command-line comparison (prints the report; no output files created):
+
+```powershell
+.\IllumioTrafficTool_v1.6.0-rc.11_Windows.exe --inspect-app-sweeps "$env:USERPROFILE\Documents\CVS\TrafficDependency"
+```
+
+Anonymous `.pending-…` files are not checkpoints. The comparison reports their disk usage at the top level, but does not read, recover, or delete them. Saved directional data and committed window checkpoints, not anonymous temporary files, determine resume coverage.
+
+#### Resume a sweep after a stop or restart (including RC8, RC9, and RC10)
 
 1. **If RC8 is still running:** use **Stop sweep and keep results** and wait for **Sweep stopped** and for the results to finish saving before exiting. Keep the entire `app-dependencies-…` folder together. Do not delete `.pending-…` files, rename CSVs, or move only the per-app reports. If the computer already restarted, leave the folder as you found it.
-2. Launch RC10, open **App Dependencies**, and set **Sweep action → Resume a previous sweep**. Select the saved profile for the **same PCE and organization**, paste the absolute path to the specific run folder containing `sweep-coverage.json`, and click **Preview saved sweep**. No traffic queries are submitted by the preview.
+2. Launch RC11, open **App Dependencies**, and set **Sweep action → Resume a previous sweep**. Select the saved profile for the **same PCE and organization** and enter the full path to the source run containing `sweep-coverage.json`. Optionally enter a separate existing **Output location for resumed results**, for example `E:\TrafficRecovery`, then click **Preview saved sweep**. Preview does not write any files or submit traffic queries.
 3. Review the original UTC dates, application count, exclusions, and number of directions that may be reusable. **RC8 did not save the PCE identity**. Confirm the selected PCE and organization only if you know this folder came from them and the original run has stopped. If the folder has no verifiable output, or its original exclusions cannot be safely reconstructed, do not combine it with another sweep.
-4. Choose the desired concurrency and click **Resume sweep**. The original dates and filters are restored automatically. Finished directions are validated before reuse, including saved five-minute capped windows, which remain partial. **Run progress** shows work reused from disk. A manual resume writes a **new sibling folder**; keep the original intact and allow space for a copy of the saved results plus the remaining traffic. If the process stops **while checking or copying the original results**, select the **original folder** again: the new folder may contain only part of that work. After preparation finishes and new queries are saved, use the resumed folder to include that newer progress.
+4. Check the destination in the preview, choose concurrency and click **Resume sweep**. A manual resume writes a **new run folder** under the selected output location (next to the source by default). It is not an in-place append. The original dates and filters are restored automatically. Finished directions are verified before reuse, including saved five-minute capped windows, which remain partial. **Run progress** shows work reused from disk.
 
 **What may need to run again:** After a graceful RC8 stop, published directional data and coverage can preserve verified windows even within a partial direction. If RC8 was killed while still writing a direction, an anonymous `.pending-…` file alone is not a checkpoint. RC9 also saves completed query windows while a direction is still running. Missing windows and any query interrupted before its results were saved must be queried again; an old PCE job is not reattached. Never assume that partial or unverifiable traffic represents a complete interval.
 

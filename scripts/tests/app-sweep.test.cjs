@@ -94,6 +94,25 @@ function fakeDOM() {
 }
 const Option = class {constructor(text,value){this.text=text;this.value=value;}};
 
+test('offline comparison streams text without a profile, and cancelling does not start a sweep',async()=>{
+    const {document,get}=fakeDOM(), calls=[];
+    let cancelNext=false;
+    const fetch=async(url,opts)=>{
+        calls.push([url,JSON.parse(opts.body)]); assert.equal(url,'/api/app-sweep/inspect');
+        if(cancelNext) return new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(Error('stop'))));
+        return {ok:true,body:new Blob(['Checking','\nCoverage leader for this plan: saved']).stream()};
+    };
+    const js=readFileSync(path.join(__dirname,'../../frontend/sweep-compare.js'),'utf8');
+    vm.runInNewContext(js,{document,AbortController,TextDecoder,fetch});
+    const run=()=>get('compareForm').dispatchEvent({type:'submit',preventDefault(){}});
+    get('comparePath').value=' /saved '; await run();
+    assert.match(get('compareReport').children.join(''),/Coverage leader/); assert.equal(get('compareBtn').disabled,false);
+    cancelNext=true; const stopping=run(); assert.equal(get('compareBtn').disabled,true);
+    get('cancelCompare').dispatchEvent({type:'click'}); await stopping;
+    assert.match(get('compareStatus').textContent,/cancelled/);assert.equal(get('comparePath').disabled,false);
+    assert.deepEqual(calls,Array(2).fill(['/api/app-sweep/inspect',{path:'/saved'}]));
+});
+
 test('PCE wait keeps the live run stoppable; browser disconnection is a different state', async () => {
   const {document,get,window} = fakeDOM();
   let state = {status:'waiting_for_pce', running:true, run_id:'one', output_dir:'/fixture/run',
@@ -166,11 +185,18 @@ test('resume previews are bound to the selected folder and profile; only reviewe
   previews.at(-1).resolve(reply({...seed,legacy_confirmation_required:undefined}));await settle();
   assert.match(get('previewStatus').textContent,/valid resume preview/);assert.equal(get('startBtn').disabled,true);
   fire('previewResume','click');previews.at(-1).resolve(reply(seed));await settle();get('confirmLegacy').checked=true;fire('confirmLegacy','change');
+  get('resumeOutput').value='/alternate';fire('resumeOutput','input');
+  assert.equal(get('startBtn').disabled,true);assert.equal(get('resumePreview').hidden,true);
+  fire('previewResume','click');
+  assert.equal(previews.at(-1).body.output_parent,'/alternate');
+  previews.at(-1).resolve(reply({...seed,output_parent:'/alternate'}));await settle();
+  assert.match(get('resumeTarget').textContent,/new folder under: \/alternate/);
+  get('confirmLegacy').checked=true;fire('confirmLegacy','change');
   get('concurrency').value='2';fire('concurrency','change');
   // Today's date and unresolved fresh sweep selections cannot change resumed scope.
   get('savePath').value='';get('endDate').value='invalid';get('order').value='sources_first';get('detail').checked=false;
   fire('runForm','submit');await settle();
-  assert.deepEqual(starts,[{profile_name:'A',resume_from:'/new',resume_token:'reviewed',confirm_legacy:true,concurrency:2}]);
+  assert.deepEqual(starts,[{profile_name:'A',resume_from:'/new',output_parent:'/alternate',resume_token:'reviewed',confirm_legacy:true,concurrency:2}]);
   assert.equal(get('confirmLegacy').checked,false);assert.equal(get('resumePreview').hidden,true);assert.equal(get('startBtn').disabled,true);
 });
 

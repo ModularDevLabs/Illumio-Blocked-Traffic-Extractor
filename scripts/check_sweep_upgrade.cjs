@@ -1,8 +1,10 @@
 // Linux binary-to-binary handoff check. No external service or saved user profile is used.
 // node scripts/check_sweep_upgrade.cjs /absolute/path/to/RC8 /absolute/path/to/RC9
+// Add --disk-recovery when testing a build with alternate output and offline comparison.
 'use strict';
 const assert = require('node:assert/strict');
-const {spawn} = require('node:child_process');
+const {spawn,execFile} = require('node:child_process');
+const {promisify} = require('node:util');
 const {createHash} = require('node:crypto');
 const {once} = require('node:events');
 const fs = require('node:fs/promises');
@@ -83,13 +85,13 @@ async function launch(temp, binary, name) {
     const end = once(child,'close').then(()=>{ended=true;}); end.catch(()=>{ended=true;});
     for (const stream of [child.stdout,child.stderr]) stream.on('data', d => {tail=(tail+d).slice(-1800);});
     const base = 'http://127.0.0.1:'+port;
-    async function api(route, body, success=true) {
+    async function api(route, body, success=true, plain=false) {
         const res = await fetch(base+route,{method:body===undefined?'GET':'POST',headers:{Origin:base,'Content-Type':'application/json'},
             body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(10000)});
         const raw = await res.text();
         if (success) assert.ok(res.ok, route+' HTTP '+res.status+' '+raw.slice(0,500));
         else assert.ok(!res.ok, route+' unexpectedly accepted unconfirmed RC8 data');
-        return raw ? JSON.parse(raw) : null;
+        return plain ? raw : raw ? JSON.parse(raw) : null;
     }
     async function stop() {
         if (!ended) child.kill('SIGTERM');
@@ -132,7 +134,7 @@ async function hashes(folder) {
     await walk(folder); return out;
 }
 function sig(j) { return [j.app,j.axis,j.start,j.end].join(' '); }
-async function check(oldBinary,newBinary) {
+async function check(oldBinary,newBinary,diskRecovery) {
     assert.equal(process.platform,'linux','Use Linux executables: XDG isolation in this check is Linux-specific.');
     const temp = await fs.mkdtemp(path.join(os.tmpdir(),'sweep-upgrade-check-'));
     const {server,fixture} = mockPCE(); let old, next;
@@ -153,12 +155,28 @@ async function check(oldBinary,newBinary) {
         assert.ok(previous.missing_windows>0, 'RC8 did not record a gap');
         assert.ok(previous.artifacts.some(a=>a.app==='Alpha' && a.kind==='app_report' && a.coverage==='complete'));
         await old.stop(); old=null;
+        if (diskRecovery) await fs.writeFile(path.join(previous.output_dir,'.pending-legacy-unfinished'),'unpublished', {flag:'wx'});
         const original = await hashes(previous.output_dir);
         console.log('RC8 stopped with one complete app and one saved half-window. Source files:',Object.keys(original).length);
 
-        fixture.phase='resume'; next=await launch(temp,newBinary,'rc9');
+        fixture.phase='resume'; next=await launch(temp,newBinary,'candidate');
         const request = {profile_name:profile,resume_from:previous.output_dir};
+        const alt = path.join(temp,'separate-output');
+        if (diskRecovery) {
+            await fs.mkdir(alt);
+            request.output_parent=alt;
+            const count=fixture.jobs.length;
+            const report=await next.api('/api/app-sweep/inspect',{path:output},true,true);
+            assert.match(report,/Fully covered app directions: 2\/6/);
+            assert.match(report,/Direct \.pending files ignored: 1/);
+            assert.ok(report.includes('Coverage leader for this plan: '+previous.output_dir),report);
+            assert.doesNotMatch(report,/COMPLETE QUERY COVERAGE/);
+            assert.equal(fixture.jobs.length,count,'inspection ran a traffic query');
+        }
         const preview = await next.api('/api/app-sweep/resume/preview',request);
+        if (diskRecovery) {
+            assert.equal(preview.output_parent,alt); assert.deepEqual(await fs.readdir(alt),[],'preview wrote to destination');
+        }
         assert.equal(preview.legacy_confirmation_required,true); assert.equal(preview.apps_total,3); assert.ok(preview.reusable_directions>=2);
         assert.equal(preview.start_date,'2025-01-01'); assert.equal(preview.end_date,'2025-01-30');
         assert.match(preview.exclude_src,/LG-SCANNERS/);
@@ -170,7 +188,7 @@ async function check(oldBinary,newBinary) {
         assert.equal(result.status,'complete', result.message);
         assert.ok(result.reused_directions>=2 && result.reused_windows>=1, JSON.stringify(result));
         assert.notEqual(result.output_dir,previous.output_dir);
-        assert.equal(path.dirname(result.output_dir),path.dirname(previous.output_dir));
+        assert.equal(path.dirname(result.output_dir), diskRecovery ? alt : path.dirname(previous.output_dir));
         const queries = fixture.jobs.filter(j=>j.phase==='resume').map(sig).sort();
         assert.deepEqual(queries,[
             ['Billing','src',middle,last], ['Billing','dst',first,last],
@@ -191,10 +209,34 @@ async function check(oldBinary,newBinary) {
         }
         assert.deepEqual(fixture.errors,[]);
         console.log('PASS: only four missing queries ran; three owner CSVs and dependencies.csv are byte-identical to an uninterrupted run. Original RC8 folder unchanged.');
+        if (diskRecovery) {
+            assert.deepEqual(await fs.readdir(output),[path.basename(previous.output_dir)],'an unexpected sibling was created under original parent');
+            // Only fixture-sized synthetic data is copied here. Compare a complete successor and an older
+            // partial backup as they would look if the operator kept both under the same parent.
+            const backup=path.join(alt,'app-dependencies-older-backup');
+            await fs.cp(previous.output_dir,backup,{recursive:true,errorOnExist:true,force:false});
+            const before=await hashes(alt), jobs=fixture.jobs.length;
+            const report=await next.api('/api/app-sweep/inspect',{path:alt},true,true);
+            const exe=path.join(temp,'candidate','extractor');
+            const {stdout}=await promisify(execFile)(exe,['--inspect-app-sweeps',alt],{cwd:temp,timeout:15000,env:{PATH:process.env.PATH,
+                XDG_CONFIG_HOME:path.join(temp,'config'),XDG_DATA_HOME:path.join(temp,'data'),XDG_CACHE_HOME:path.join(temp,'cache'),TMPDIR:temp}});
+            for (const comparison of [report,stdout]) {
+                assert.match(comparison,/Plan 1 \(2 readable folder\(s\)\)/);
+                assert.match(comparison,/COMPLETE QUERY COVERAGE/);
+                assert.deepEqual(comparison.split('\n').filter(l=>l.startsWith('Coverage leader for this plan: ')),['Coverage leader for this plan: '+result.output_dir]);
+                assert.match(comparison,/RC8 did not record its PCE identity/);
+                assert.match(comparison,/Direct \.pending files ignored: 1/);
+            }
+            assert.deepEqual(await hashes(alt),before,'offline inspection changed output artifacts');
+            assert.deepEqual(await hashes(previous.output_dir),original,'offline inspection changed old source');
+            assert.equal(fixture.jobs.length,jobs,'offline inspection submitted traffic');
+            console.log('PASS: alternate parent received the only new run; offline CLI and UI endpoint selected its complete coverage over the partial backup without issuing queries or changing files.');
+        }
     } finally {
         await old?.stop(); await next?.stop(); await close(server);
         await fs.rm(temp,{recursive:true,force:true}); // Only this private mkdtemp fixture directory.
     }
 }
-if (process.argv.length!==4) { console.error('Usage: node scripts/check_sweep_upgrade.cjs <Linux-RC8-executable> <Linux-RC9-executable>'); process.exitCode=2; }
-else check(...process.argv.slice(2).map(p=>path.resolve(p))).catch(e=>{console.error(e);process.exitCode=1;});
+const diskRecovery=process.argv.length===5 && process.argv[4]==='--disk-recovery';
+if (process.argv.length!==4 && !diskRecovery) { console.error('Usage: node scripts/check_sweep_upgrade.cjs <Linux-RC8-executable> <Linux-candidate-executable> [--disk-recovery]'); process.exitCode=2; }
+else check(path.resolve(process.argv[2]),path.resolve(process.argv[3]),diskRecovery).catch(e=>{console.error(e);process.exitCode=1;});

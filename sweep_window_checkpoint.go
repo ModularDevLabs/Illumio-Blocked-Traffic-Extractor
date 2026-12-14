@@ -72,7 +72,7 @@ func (w *sweepDirectionWriter) windowStore() (*sweepWindowStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	w.checkpoints = &sweepWindowStore{name: name, files: &sweepArtifacts{root: dir, pending: map[*sweepOutput]bool{}}}
+	w.checkpoints = &sweepWindowStore{name: name, files: &sweepArtifacts{root: dir, pending: map[*sweepOutput]bool{}, syncOutput: w.a.syncOutput}}
 	return w.checkpoints, nil
 }
 

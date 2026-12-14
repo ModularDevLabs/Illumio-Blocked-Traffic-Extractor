@@ -83,28 +83,37 @@ type sweepArtifacts struct {
 	appReports []sweepAppReportRecord // indexed by the discovered label, not its display name
 	pendingMu  sync.Mutex
 	pending    map[*sweepOutput]bool
+	// Optional file-sync implementation (nil uses os.File.Sync). Scoped to
+	// this run so ENOSPC at a particular publication boundary is testable.
+	syncOutput func(*os.File, string) error
 }
 
 // Every user-selected output directory gets a new private child for each run.
 // No label text or URL from the PCE can select a filesystem path.
 func newSweepArtifacts(parentDir string, apps []illumio.Label, start, end time.Time, includeDetail bool, extraLabelKeys ...string) (*sweepArtifacts, error) {
-	if len(apps) == 0 || !end.After(start) {
-		return nil, fmt.Errorf("sweep requires applications and a nonempty date range")
-	}
 	parent, err := openExistingRoot(parentDir)
 	if err != nil {
 		return nil, err
 	}
 	defer parent.Close()
+	return newSweepArtifactsIn(parent, apps, start, end, includeDetail, extraLabelKeys...)
+}
+
+// Use the already reviewed and pinned directory. In particular, don't open a
+// resume destination by pathname again after contacting a potentially slow PCE.
+func newSweepArtifactsIn(parent *os.Root, apps []illumio.Label, start, end time.Time, includeDetail bool, extraLabelKeys ...string) (*sweepArtifacts, error) {
+	if len(apps) == 0 || !end.After(start) {
+		return nil, fmt.Errorf("sweep requires applications and a nonempty date range")
+	}
 	name := "app-dependencies-" + time.Now().UTC().Format("20060102T150405Z") + "-" + rand.Text()[:10]
-	if err = parent.Mkdir(name, 0700); err != nil {
+	if err := parent.Mkdir(name, 0700); err != nil {
 		return nil, err
 	}
 	dir, err := parent.OpenRoot(name)
 	if err != nil {
 		return nil, err
 	}
-	a := &sweepArtifacts{Dir: filepath.Join(filepath.Clean(strings.TrimSpace(parentDir)), name), root: dir, apps: slices.Clone(apps), start: start.UTC(), end: end.UTC(), detail: includeDetail, byName: map[string]int{}, pending: map[*sweepOutput]bool{}}
+	a := &sweepArtifacts{Dir: filepath.Join(parent.Name(), name), root: dir, apps: slices.Clone(apps), start: start.UTC(), end: end.UTC(), detail: includeDetail, byName: map[string]int{}, pending: map[*sweepOutput]bool{}}
 	seen := map[string]bool{}
 	for _, key := range append([]string{"role", "app", "env", "loc"}, extraLabelKeys...) {
 		key = strings.ToLower(strings.TrimSpace(key))
@@ -184,8 +193,14 @@ func (p *sweepOutput) publish(final string, replace bool) error {
 			return err
 		}
 	}
-	if err := p.f.Sync(); err != nil {
-		return err
+	var syncErr error
+	if p.a.syncOutput == nil {
+		syncErr = p.f.Sync()
+	} else {
+		syncErr = p.a.syncOutput(p.f, final)
+	}
+	if syncErr != nil {
+		return syncErr
 	}
 	var info os.FileInfo
 	if p.a.cleanupDetail && !replace && (strings.HasSuffix(final, ".traffic.csv") || strings.HasSuffix(final, "-traffic.csv") || strings.HasSuffix(final, "-traffic_PARTIAL.csv")) {
@@ -304,6 +319,13 @@ func (a *sweepArtifacts) finishAppReport(i int, normalFinish bool) (sweepAppRepo
 		if count := audit.suppressed[side]; count != 0 {
 			recovery := stem + ".overlap.traffic.csv"
 			if err := audit.sinks[side].finish(recovery, count); err != nil {
+				if isSweepDiskFull(err) {
+					// Both full directional files still exist. Never publish a
+					// compacted handoff or continue querying on a full disk.
+					a.records[2*i], a.records[2*i+1] = src, dst
+					a.appReports[i] = existing
+					return sweepAppReportRecord{}, err
+				}
 				warnings = append(warnings, "Directional traffic retained: could not save "+recovery+": "+err.Error())
 				continue
 			}
@@ -336,7 +358,11 @@ func (a *sweepArtifacts) finishAppReport(i int, normalFinish bool) (sweepAppRepo
 		warnings = append(warnings, "Directional traffic retained: could not flush the published artifacts: "+err.Error())
 		record.CleanupWarning = strings.Join(warnings, " ")
 		a.appReports[i] = record
-		return record, a.writeRunManifest("in progress", "", true)
+		rewriteErr := a.writeRunManifest("in progress", "", true)
+		if isSweepDiskFull(err) {
+			return record, errors.Join(err, rewriteErr)
+		}
+		return record, rewriteErr
 	}
 	rewrite := false
 	for side, rec := range inputs {
@@ -647,7 +673,11 @@ func (w *sweepDirectionWriter) abort() {
 	if w.raw != nil {
 		w.raw.discard()
 	}
-	if w.record != nil {
+	// After the directional file set is complete, only publication of the
+	// shared manifest may have failed. Preserve this valid record in memory:
+	// another worker may yet publish it. The prior durable manifest can
+	// recover the direction from its retained window archives in either case.
+	if w.record != nil && w.record.CSV == "" {
 		w.record.Status = "artifact error"
 		w.a.manifestMu.Lock()
 		w.a.records[w.slot] = *w.record
