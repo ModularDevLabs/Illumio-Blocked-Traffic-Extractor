@@ -43,6 +43,7 @@ func openSweepInput(root *os.Root, name string) (*os.File, error) {
 }
 
 type savedSweep struct {
+	Canonical  string                 `json:"combined_csv,omitempty"`
 	Version    int                    `json:"version"`
 	Start      time.Time              `json:"start"`
 	End        time.Time              `json:"end_exclusive"`

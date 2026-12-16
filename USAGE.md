@@ -91,7 +91,7 @@ Exclusions already saved on a profile are matched against that profile’s list.
 #### Skip a slow application (RC12)
 
 - **While running:** In **App Dependencies → Run progress**, click **Skip app** next to the active label and confirm. Only that application's remaining inbound and outbound queries are skipped. The other workers continue in the same folder. The slot moves on after saving existing results, which can take time for large files.
-- **After a stop:** Choose **Resume a previous sweep** and **Preview saved sweep** as described below. Expand **Skip applications this run (optional)**, search for one or more unfinished applications, check them, then click **Resume sweep**. Started applications are listed first. If names repeat, compare the label hrefs. A manual resume creates a separate folder, so allow disk space for recovered data.
+- **After a stop:** Choose **Resume a previous sweep** and **Preview saved sweep** as described below. Expand **Skip applications this run (optional)**, search for one or more unfinished applications, check them, then resume. Started applications are listed first. If names repeat, compare the label hrefs. Use **Resume in the same folder** to avoid copying completed applications.
 - **To come back later:** Resume from the latest run containing the partial reports, leaving those applications unchecked. Verified windows are reused and missing intervals are eligible for collection. Skip choices apply only to one run.
 
 For example, if one five-minute window was saved at the PCE cap and you skip during the next download, the saved rows stay **capped**. The unfinished download and remaining unqueried intervals are **missing**, not zero traffic. Look for the app's `_PARTIAL.csv` and directional coverage files. Skipping is not an exclusion: other apps' reports can still show this app as a peer. The extractor never automatically skips an app based on its cap count.
@@ -114,17 +114,29 @@ Stop any extractor still writing there and keep the **entire** set of run folder
 For a fully offline command-line comparison (prints the report; no output files created):
 
 ```powershell
-.\IllumioTrafficTool_v1.6.0-rc.12_Windows.exe --inspect-app-sweeps "$env:USERPROFILE\Documents\CVS\TrafficDependency"
+.\IllumioTrafficTool_v1.6.0-rc.13_Windows.exe --inspect-app-sweeps "$env:USERPROFILE\Documents\CVS\TrafficDependency"
 ```
 
 Anonymous `.pending-…` files are not checkpoints. The comparison reports their disk usage at the top level, but does not read, recover, or delete them. Saved directional data and committed window checkpoints, not anonymous temporary files, determine resume coverage.
 
-#### Resume a sweep after a stop or restart (including RC8 through RC11)
+#### Resume in the same folder (RC9 and newer saved sweeps)
+
+1. Stop the original sweep, wait for saving to finish and close its executable. Close any CSVs open in Excel. If the machine restarted, keep the whole run folder intact.
+2. In **App Dependencies → Resume a previous sweep**, select the original PCE profile and the exact `app-dependencies-…` folder containing `sweep-coverage.json`. Check **Resume in the same folder** before **Preview saved sweep**.
+3. Review the folder, dates, filters and optional app skips. Choose **Resume in the same folder** and confirm. For tight disk space, choose **1** concurrent query.
+
+Completed application reports are verified by reading them, without copying them into a second run. The extractor also reuses existing committed window archives. It may take time to verify large files. The original dates, exclusions and five-minute cap handling do not change.
+
+This mode **updates the selected run**, including its coverage and combined summary. Leave space for new traffic, compressed checkpoints and CSV assembly for active apps. A partial report may be converted back into checkpoints before its replacement is assembled. Its previous files are retired only after a recoverable handoff. After another interruption, select this same folder again. Check progress and coverage, not an old summary, until the resumed run finishes.
+
+Do not remove `.sweep-lock`: it is an empty file and its lock is released automatically when the process exits. Older executables do not honor this lock. Never run two extractors against the same folder. If the tool reports a conflicting file, keep it and investigate before retrying. Use a separate folder instead if you need an untouched original or want to switch drives.
+
+#### Resume into a separate folder (including RC8)
 
 1. **If RC8 is still running:** use **Stop sweep and keep results** and wait for **Sweep stopped** and for the results to finish saving before exiting. Keep the entire `app-dependencies-…` folder together. Do not delete `.pending-…` files, rename CSVs, or move only the per-app reports. If the computer already restarted, leave the folder as you found it.
-2. Launch RC12, open **App Dependencies**, and set **Sweep action → Resume a previous sweep**. Select the saved profile for the **same PCE and organization** and enter the full path to the source run containing `sweep-coverage.json`. Optionally enter a separate existing **Output location for resumed results**, for example `E:\TrafficRecovery`, then click **Preview saved sweep**. Preview does not write any files or submit traffic queries.
+2. Open **App Dependencies**, and set **Sweep action → Resume a previous sweep**. Leave **Resume in the same folder** unchecked. Select the saved profile for the **same PCE and organization** and enter the full path to the source run containing `sweep-coverage.json`. Optionally enter a separate existing **Output location for resumed results**, for example `E:\TrafficRecovery`, then click **Preview saved sweep**. Preview does not write any files or submit traffic queries.
 3. Review the original UTC dates, application count, exclusions, and number of directions that may be reusable. **RC8 did not save the PCE identity**. Confirm the selected PCE and organization only if you know this folder came from them and the original run has stopped. If the folder has no verifiable output, or its original exclusions cannot be safely reconstructed, do not combine it with another sweep.
-4. Check the destination in the preview, choose concurrency and click **Resume sweep**. A manual resume writes a **new run folder** under the selected output location (next to the source by default). It is not an in-place append. The original dates and filters are restored automatically. Finished directions are verified before reuse, including saved five-minute capped windows, which remain partial. **Run progress** shows work reused from disk.
+4. Check the destination in the preview, choose concurrency and click **Resume sweep**. This option writes a **new run folder** under the selected output location (next to the source by default). The original dates and filters are restored automatically. Finished directions are verified before reuse, including saved five-minute capped windows, which remain partial. **Run progress** shows work reused from disk.
 
 **What may need to run again:** After a graceful RC8 stop, published directional data and coverage can preserve verified windows even within a partial direction. If RC8 was killed while still writing a direction, an anonymous `.pending-…` file alone is not a checkpoint. RC9 also saves completed query windows while a direction is still running. Missing windows and any query interrupted before its results were saved must be queried again; an old PCE job is not reattached. Never assume that partial or unverifiable traffic represents a complete interval.
 

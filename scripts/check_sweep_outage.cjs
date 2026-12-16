@@ -106,7 +106,13 @@ async function startTool(tmp,binary) {
     try {
         await poll('startup',async()=>{if(closed)throw Error(log);try{return await api('version');}catch{return false;}},10000);
     } catch(err) {await shutdown();throw err;}
-    return {api,shutdown};
+    // Simulate a power loss after a committed window, without running the
+    // orderly shutdown path. Only the isolated fixture's own process is killed.
+    async function crash() {
+        if (!closed) tool.kill('SIGKILL');
+        await done;
+    }
+    return {api,shutdown,crash};
 }
 async function readHashes(dir,all=false) {
     const hashes={};

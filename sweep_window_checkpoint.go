@@ -226,7 +226,12 @@ func (w *sweepDirectionWriter) adoptCheckpoint(p *sweepOutput, meta sweepWindowM
 		}
 	}
 	first, _ := windowBounds(meta)
-	store.commits = append(store.commits, sweepLocalWindow{name, info, first})
+	w.recordCheckpoint(sweepLocalWindow{name, info, first}, meta, edges)
+	return nil
+}
+
+func (w *sweepDirectionWriter) recordCheckpoint(file sweepLocalWindow, meta sweepWindowMeta, edges map[sweepEdge]sweepCounts) {
+	w.checkpoints.commits = append(w.checkpoints.commits, file)
 	w.complete = append(w.complete, meta.Complete...)
 	w.capped = append(w.capped, meta.Capped...)
 	for k, v := range edges {
@@ -234,7 +239,6 @@ func (w *sweepDirectionWriter) adoptCheckpoint(p *sweepOutput, meta sweepWindowM
 	}
 	w.record.Rows += meta.Rows
 	w.record.Ambiguous += meta.Ambiguous
-	return nil
 }
 
 func readWindowZip(root *os.Root, name string) (*os.File, map[string]*zip.File, error) {
@@ -501,6 +505,10 @@ func (w *sweepDirectionWriter) importActiveWindow(ctx context.Context, old *os.R
 		return err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
 	m, err := readWindowMeta(z["window.json"])
 	if err != nil {
 		return err
@@ -515,8 +523,7 @@ func (w *sweepDirectionWriter) importActiveWindow(ctx context.Context, old *os.R
 	if err != nil {
 		return err
 	}
-	m.RunID = w.newMeta(nil, nil).RunID // the successor is a self-contained snapshot
-	return w.saveCheckpoint(m, edges, func(out *csv.Writer) error {
+	detail := func(out *csv.Writer) error {
 		in, err := z["traffic.csv"].Open()
 		if err != nil {
 			return err
@@ -539,12 +546,33 @@ func (w *sweepDirectionWriter) importActiveWindow(ctx context.Context, old *os.R
 			if err = verify.add(row); err != nil {
 				return err
 			}
-			if err = out.Write(sweepCells(row)); err != nil {
+			if out == nil {
+				for _, cell := range row {
+					if safeCSVCell(cell) != cell {
+						return errors.New("unsafe cell in saved checkpoint")
+					}
+				}
+			} else if err = out.Write(sweepCells(row)); err != nil {
 				return err
 			}
 		}
 		return verify.finish()
-	})
+	}
+	if w.a.inPlace {
+		if m.Detail {
+			if err := detail(nil); err != nil {
+				return err
+			}
+		}
+		if err := verifyResumeInput(old, name, info); err != nil {
+			return err
+		}
+		first, _ := windowBounds(m)
+		w.recordCheckpoint(sweepLocalWindow{name, info, first}, m, edges)
+		return nil
+	}
+	m.RunID = w.newMeta(nil, nil).RunID // the successor is a self-contained snapshot
+	return w.saveCheckpoint(m, edges, detail)
 }
 
 func (r *sweepResumeInput) seedDirection(ctx context.Context, w *sweepDirectionWriter) ([]ExtractionWindow, error) {
@@ -552,6 +580,11 @@ func (r *sweepResumeInput) seedDirection(ctx context.Context, w *sweepDirectionW
 		return nil, w.err
 	}
 	rec := r.Directions[w.slot]
+	if w.a.inPlace {
+		// This app's prior reports have already been transferred to
+		// durable checkpoints or were retained as finished directions.
+		rec = *w.record
+	}
 	if rec.Application != w.record.Application || rec.LabelHref != w.record.LabelHref || rec.Direction != w.record.Direction {
 		return nil, errors.New("resume direction identity changed")
 	}
@@ -573,6 +606,13 @@ func (r *sweepResumeInput) seedDirection(ctx context.Context, w *sweepDirectionW
 			defer dir.Close()
 			if actual, err := dir.Stat("."); err != nil || !os.SameFile(info, actual) {
 				return nil, errors.New("resume checkpoint directory changed")
+			}
+			if w.a.inPlace {
+				pinned, err := dir.OpenRoot(".")
+				if err != nil {
+					return nil, err
+				}
+				w.checkpoints = &sweepWindowStore{name: name, files: &sweepArtifacts{root: pinned, pending: map[*sweepOutput]bool{}, syncOutput: w.a.syncOutput}}
 			}
 			d, err := dir.Open(".")
 			if err != nil {

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -137,6 +140,74 @@ func (audit *sweepOverlapAudit) discard() {
 }
 
 func (a *sweepArtifacts) mergeAppReport(inputs *os.Root, index int, src, dst sweepDirectionRecord, audit *sweepOverlapAudit) (string, error) {
+	p, err := a.newOutput()
+	if err != nil {
+		return "", err
+	}
+	defer p.discard()
+	name, err := a.renderAppReport(context.Background(), p.f, inputs, index, src, dst, audit)
+	if err != nil || name == "" {
+		return "", err
+	}
+	if err := p.publish(name, false); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// Compare regenerated CSV bytes directly with the existing owner file. In
+// particular, a truncated report ending on a row boundary is valid CSV but
+// is not a valid replacement for the original traffic. No temporary output
+// or full-file buffer is needed, even for unusually wide fields.
+type sweepReportComparator struct{ saved *bufio.Reader }
+
+func (c sweepReportComparator) Write(p []byte) (int, error) {
+	for offset := 0; offset < len(p); {
+		n := min(c.saved.Size(), len(p)-offset)
+		got, err := c.saved.Peek(n)
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return offset, err
+		}
+		if !bytes.Equal(got, p[offset:offset+n]) {
+			return offset, fmt.Errorf("report does not match its saved directional inputs")
+		}
+		_, _ = c.saved.Discard(n) // n bytes already buffered by Peek
+		offset += n
+	}
+	return len(p), nil
+}
+
+func (a *sweepArtifacts) compareSavedAppReport(ctx context.Context, inputs *os.Root, file string, index int, src, dst sweepDirectionRecord) error {
+	f, err := openSweepInput(inputs, file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	check := sweepReportComparator{bufio.NewReaderSize(f, 128*1024)}
+	name, err := a.renderAppReport(ctx, check, inputs, index, src, dst, nil)
+	if err != nil {
+		return fmt.Errorf("verify %s: %w", file, err)
+	}
+	if name != file {
+		return fmt.Errorf("unexpected application report %s", file)
+	}
+	if _, err = check.saved.Peek(1); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("unexpected trailing data in %s", file)
+		}
+		return err
+	}
+	return verifyResumeInput(inputs, file, info)
+}
+
+func (a *sweepArtifacts) renderAppReport(ctx context.Context, out io.Writer, inputs *os.Root, index int, src, dst sweepDirectionRecord, audit *sweepOverlapAudit) (string, error) {
 	if index < 0 || index >= len(a.apps) {
 		return "", fmt.Errorf("invalid application index %d", index)
 	}
@@ -167,12 +238,7 @@ func (a *sweepArtifacts) mergeAppReport(inputs *os.Root, index int, src, dst swe
 		name += "_PARTIAL"
 	}
 	name += ".csv"
-	p, err := a.newOutput()
-	if err != nil {
-		return "", err
-	}
-	defer p.discard()
-	w := csv.NewWriter(p.f)
+	w := csv.NewWriter(out)
 	if err := w.Write(append(slices.Clone(sweepAppColumns), header...)); err != nil {
 		return "", err
 	}
@@ -237,6 +303,9 @@ func (a *sweepArtifacts) mergeAppReport(inputs *os.Root, index int, src, dst swe
 			var counted int64
 			rowsColumn := slices.Index(header, "PCE Result Rows")
 			for {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				row, err := r.Read()
 				if err == io.EOF {
 					if counted != rec.Rows {
@@ -315,9 +384,6 @@ func (a *sweepArtifacts) mergeAppReport(inputs *os.Root, index int, src, dst swe
 	}
 	w.Flush()
 	if err := w.Error(); err != nil {
-		return "", err
-	}
-	if err := p.publish(name, false); err != nil {
 		return "", err
 	}
 	return name, nil

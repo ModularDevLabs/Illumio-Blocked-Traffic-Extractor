@@ -22,6 +22,7 @@ import (
 )
 
 type appSweepRequest struct {
+	inPlace               bool                  // only the reviewed resume endpoint can enable this
 	resumeParent          *os.Root              // owned by the worker after a successful launch
 	SkipAppHrefs          []string              `json:"-"` // validated by the resume endpoint, never part of the filter
 	Profile               string                `json:"profile_name"`
@@ -549,7 +550,9 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		return "failed", "All discovered applications are excluded on both sides. No traffic queries were submitted."
 	}
 	var a *sweepArtifacts
-	if req.resumeParent != nil {
+	if req.inPlace {
+		a, err = src.continueInPlace()
+	} else if req.resumeParent != nil {
 		// Fail closed if a drive was remapped or a directory was renamed
 		// while discovery or the PCE connection was waiting.
 		if err = validateResumeParent(ctx, src.root, req.resumeParent); err == nil {
@@ -562,6 +565,9 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		if isSweepDiskFull(err) {
 			return "failed", "Output disk full while setting up the sweep. No traffic queries ran. Free space or use another output drive; if resuming, select the original saved folder again."
 		}
+		if req.inPlace {
+			return "failed", "Could not resume in the same folder: " + err.Error()
+		}
 		return "failed", "Could not create sweep output: " + err.Error()
 	}
 	defer a.Close()
@@ -569,7 +575,9 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		return "failed", "The original traffic CSV schema could not be reproduced; no queries ran."
 	}
 	a.cleanupDetail = !req.KeepDirectionalDetail && req.Detail
-	a.resume = newSweepResumeBinding(cfg, req, a.keys, filters)
+	if !req.inPlace {
+		a.resume = newSweepResumeBinding(cfg, req, a.keys, filters)
+	}
 	a.checkpointWindows = true
 	if scope.Source != "" || scope.Destination != "" {
 		a.scope = &scope
@@ -578,7 +586,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 			a.records[2*i+1].ExcludedByFilter = filters.excludesAnchor(app, sweepDestination)
 		}
 	}
-	if err := a.writeRunManifest("in progress", "", true); err != nil {
+	if err := a.startSweepManifest(); err != nil {
 		if isSweepDiskFull(err) {
 			return "failed", "Output disk full before the sweep settings could be saved. No traffic queries ran. Free space or use another output drive; if resuming, select the original saved folder again."
 		}
@@ -627,7 +635,13 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 			m.update(func(s *appSweepStatus) {
 				s.Message = "Checking saved results for " + app.Value + " before querying missing traffic."
 			})
-			ok, err := src.importFinishedApp(ctx, a, i)
+			var ok bool
+			var err error
+			if req.inPlace {
+				ok, err = src.reuseInPlace(ctx, i, slices.Contains(req.SkipAppHrefs, app.Href))
+			} else {
+				ok, err = src.importFinishedApp(ctx, a, i)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return "cancelled", "Stopped during resume preparation. The original folder is unchanged."
@@ -635,7 +649,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				if isSweepDiskFull(err) {
 					return "failed", "Output disk full while copying saved results. No new traffic queries ran. Keep the original folder: " + src.root.Name() + ". Free space or select another output drive; resume from the original, not the incomplete copy."
 				}
-				return "failed", "Could not import saved results for " + app.Value + ": " + err.Error() + ". The original folder is unchanged."
+				return "failed", "Could not verify saved results for " + app.Value + ": " + err.Error() + ". No new traffic queries ran."
 			}
 			if !ok {
 				continue
@@ -647,6 +661,11 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				if err != nil {
 					return "failed", err.Error()
 				}
+				if cov == nil {
+					// Skipped one-sided app: its unstarted direction stays missing.
+					m.update(func(s *appSweepStatus) { s.Missing++ })
+					continue
+				}
 				m.update(func(s *appSweepStatus) {
 					s.ReusedDirections++
 					if rec.ExcludedByFilter {
@@ -654,6 +673,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 					} else {
 						s.Complete += len(cov.Complete)
 						s.Capped += len(cov.Capped)
+						s.Missing += len(cov.Missing)
 						s.ReusedWindows += len(cov.Complete) + len(cov.Capped)
 					}
 				})
@@ -667,6 +687,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 			m.update(func(s *appSweepStatus) { s.AppsDone++; s.DirectionsDone += 2 })
 		}
 	}
+	prepared := make([]bool, len(apps))
 	runErr := runSweepPlan(ctx, len(apps), req.Concurrency, req.Order, func(ctx context.Context, i int, direction string) error {
 		if reused[i] {
 			return nil
@@ -676,6 +697,51 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		// committed data and finalizing reports still use the whole-run context.
 		queryCtx, untrack := m.trackDirection(ctx, sweepActiveQuery{App: app.Value, LabelHref: app.Href, Direction: direction})
 		defer untrack()
+		if req.inPlace {
+			// Resume always schedules both directions on the same worker.
+			if direction == sweepSource {
+				if err := src.prepareInPlaceApp(ctx, a, i, errors.Is(context.Cause(queryCtx), errSkipSweepApp)); err != nil {
+					return fmt.Errorf("preparing %s in place: %w", app.Value, err)
+				}
+				prepared[i] = true
+			}
+			slot := 2 * i
+			if direction == sweepDestination {
+				slot++
+			}
+			if rec := a.records[slot]; rec.CSV != "" {
+				c, err := src.coverage(ctx, slot)
+				if err != nil {
+					return err
+				}
+				m.publish(rec.CSV, app.Value, direction, rec.Status, "")
+				m.publish(rec.Coverage, app.Value, direction, rec.Status, "")
+				if !a.cleanupDetail {
+					m.publish(rec.Detail, app.Value, direction, rec.Status, "")
+				}
+				if direction == sweepDestination {
+					if err := publishApp(i, true); err != nil {
+						return err
+					}
+				}
+				m.update(func(s *appSweepStatus) {
+					s.DirectionsDone++
+					s.ReusedDirections++
+					if direction == sweepDestination {
+						s.AppsDone++
+					}
+					if rec.ExcludedByFilter {
+						s.ExcludedDirections++
+					} else {
+						s.Complete += len(c.Complete)
+						s.Capped += len(c.Capped)
+						s.Missing += len(c.Missing)
+						s.ReusedWindows += len(c.Complete) + len(c.Capped)
+					}
+				})
+				return nil
+			}
+		}
 		w := a.beginDirection(i, direction)
 		var gaps []ExtractionWindow
 		capped := false
@@ -815,6 +881,9 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 	var salvageErr error
 	if runErr != nil {
 		for i := range apps {
+			if req.inPlace && !prepared[i] {
+				continue // no reports from untouched or unverified prior directions
+			}
 			err := publishApp(i, false)
 			if isSweepDiskFull(err) {
 				return "failed", sweepDiskFullMessage(a.Dir)
@@ -823,6 +892,15 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				salvageErr = err
 			}
 		}
+	}
+	if req.inPlace && runErr != nil {
+		// Unvisited inputs have not necessarily been verified. Keep the last
+		// published summary rather than mixing them with this attempt's data.
+		m.publish(sweepCoverageName, "", "", "partial", "")
+		if salvageErr != nil || !errors.Is(runErr, context.Canceled) {
+			return "failed", errors.Join(runErr, salvageErr).Error() + ". The combined summary was not refreshed. Keep the run folder for recovery."
+		}
+		return "cancelled", "Sweep stopped. Saved app results and checkpoints are in the same folder. The previous combined summary was not refreshed."
 	}
 	summary, e := a.finishRun()
 	if isSweepDiskFull(e) {

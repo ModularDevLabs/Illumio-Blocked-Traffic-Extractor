@@ -143,15 +143,16 @@ type sweepResumeRequest struct {
 	Profile       string   `json:"profile_name"`
 	From          string   `json:"resume_from"`
 	OutputParent  string   `json:"output_parent,omitempty"`
+	InPlace       bool     `json:"in_place,omitempty"`
 	Token         string   `json:"resume_token"`
 	ConfirmLegacy bool     `json:"confirm_legacy"`
 	Concurrency   int      `json:"concurrency"`
 	SkipAppHrefs  []string `json:"skip_app_hrefs,omitempty"`
 }
 
-func sweepPreviewToken(src *sweepResumeInput, cfg Config, output string) string {
+func sweepPreviewToken(src *sweepResumeInput, cfg Config, output string, inPlace bool) string {
 	mac := hmac.New(sha256.New, []byte(sweepExclusionCatalogKey(cfg)))
-	b, _ := json.Marshal([3]string{src.root.Name(), src.ManifestHash, output})
+	b, _ := json.Marshal([]any{src.root.Name(), src.ManifestHash, output, inPlace})
 	mac.Write(b)
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -192,18 +193,26 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 			writeJSONError(w, 400, err.Error())
 			return
 		}
-		dest, err := openResumeParent(r.Context(), src.root, input.OutputParent)
-		if err != nil {
-			writeJSONError(w, 400, "Could not use the resume output location: "+err.Error())
-			return
-		}
-		defer func() {
-			if owned {
-				dest.Close()
+		if input.InPlace {
+			if src.Resume == nil || strings.TrimSpace(input.OutputParent) != "" {
+				writeJSONError(w, 400, "Same-folder resume requires a sweep with saved PCE identity (RC9 or newer) and no alternate output location. Use a separate folder for older runs.")
+				return
 			}
-		}()
-		req.Folder, req.resumeParent = dest.Name(), dest
-		token := sweepPreviewToken(src, cfg, req.Folder)
+			req.Folder, req.inPlace = src.root.Name(), true
+		} else {
+			dest, err := openResumeParent(r.Context(), src.root, input.OutputParent)
+			if err != nil {
+				writeJSONError(w, 400, "Could not use the resume output location: "+err.Error())
+				return
+			}
+			defer func() {
+				if owned {
+					dest.Close()
+				}
+			}()
+			req.Folder, req.resumeParent = dest.Name(), dest
+		}
+		token := sweepPreviewToken(src, cfg, req.Folder, req.inPlace)
 		if preview {
 			candidates, err := src.skippableApps(r.Context(), nil)
 			if err != nil {
@@ -216,7 +225,7 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 				"start_date": src.Start.UTC().Format(time.DateOnly), "end_date": src.End.UTC().AddDate(0, 0, -1).Format(time.DateOnly),
 				"apps_total": len(src.Apps), "directions_total": len(src.Directions), "reusable_directions": src.Candidates, "include_detail": req.Detail,
 				"exclude_src": describeSweepExclusions(req.ExcludeSrc, req.ExcludeSrcObjects), "exclude_dst": describeSweepExclusions(req.ExcludeDst, req.ExcludeDstObjects),
-				"source_dir": src.root.Name(), "output_parent": req.Folder, "status": src.Status, "skip_candidates": candidates,
+				"source_dir": src.root.Name(), "output_parent": req.Folder, "in_place": req.inPlace, "status": src.Status, "skip_candidates": candidates,
 			})
 			return
 		}

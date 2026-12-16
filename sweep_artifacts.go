@@ -64,6 +64,10 @@ type sweepAppReportRecord struct {
 }
 
 type sweepArtifacts struct {
+	inPlace           bool
+	unlock            func()
+	previousSummary   string
+	summaryInfo       map[string]os.FileInfo
 	resume            *sweepResumeBinding
 	checkpointWindows bool // live RC9 sweeps; offline conversion never produces checkpoints
 	scope             *sweepRunScope
@@ -144,6 +148,9 @@ func (a *sweepArtifacts) Close() {
 		p.discard()
 	}
 	_ = a.root.Close()
+	if a.unlock != nil {
+		a.unlock()
+	}
 }
 
 type sweepOutput struct {
@@ -183,13 +190,13 @@ func (p *sweepOutput) discard() {
 	}
 }
 
-// Publish only fully flushed, closed artifacts. Only the manifest created by
-// this run is replaceable; prior runs live in different directories.
+// Publish only fully flushed, closed artifacts. A crash before the manifest
+// handoff can leave an unindexed file in an in-place destination.
 func (p *sweepOutput) publish(final string, replace bool) error {
 	if !replace {
-		if _, err := p.a.root.Lstat(final); err == nil {
+		if _, err := p.a.root.Lstat(final); err == nil && !p.a.inPlace {
 			return os.ErrExist
-		} else if !errors.Is(err, os.ErrNotExist) {
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -210,6 +217,15 @@ func (p *sweepOutput) publish(final string, replace bool) error {
 		return err
 	}
 	p.f = nil
+	if p.a.inPlace && isSweepSummary(final) {
+		if err := p.a.verifySummaryTarget(final); err != nil {
+			return err
+		}
+	} else if p.a.inPlace && !replace {
+		if err := p.checkInterruptedOutput(final); err != nil {
+			return err
+		}
+	}
 	if err := p.a.root.Rename(p.name, final); err != nil {
 		return err
 	}
@@ -247,6 +263,9 @@ func (a *sweepArtifacts) writeJSON(name string, v any, replace bool) error {
 	return p.publish(name, replace)
 }
 func (a *sweepArtifacts) writeRunManifest(status, combined string, replace bool) error {
+	if a.inPlace && status == "in progress" && combined == "" {
+		combined = a.previousSummary
+	}
 	version := 1
 	for _, r := range a.records {
 		if r.DetailInAppReport != "" || r.Recovery != "" {
@@ -809,28 +828,40 @@ func (w *sweepDirectionWriter) finish(missing []ExtractionWindow, interruption e
 // Compose from finished direction files one row at a time. No estate-wide
 // flow map is held, and the inbound and outbound observations are never summed.
 func (a *sweepArtifacts) finishRun() (string, error) {
-	status := "complete"
-	for _, rec := range a.records {
-		if rec.Status != "complete" || rec.Ambiguous > 0 {
-			status = "partial"
-			break
-		}
-	}
+	status, name := a.summaryTarget()
 	p, err := a.newOutput()
 	if err != nil {
 		return "", err
 	}
 	defer p.discard()
-	w := csv.NewWriter(p.f)
-	if err = w.Write(append(slices.Clone(sweepEdgeHeader), "Sweep Coverage")); err != nil {
+	if err := a.writeSweepSummary(p.f, status); err != nil {
 		return "", err
+	}
+	if err := p.publish(name, a.inPlace && a.summaryInfo[name] != nil); err != nil {
+		return "", err
+	}
+	if err := a.writeRunManifest(status, name, true); err != nil {
+		return "", err
+	}
+	if a.inPlace {
+		if err := a.retireOldSummary(name); err != nil {
+			return "", err
+		}
+	}
+	return name, nil
+}
+
+func (a *sweepArtifacts) writeSweepSummary(out io.Writer, status string) error {
+	w := csv.NewWriter(out)
+	if err := w.Write(append(slices.Clone(sweepEdgeHeader), "Sweep Coverage")); err != nil {
+		return err
 	}
 	for _, rec := range a.records {
 		if rec.CSV == "" {
 			continue
 		}
-		err = func() error {
-			f, err := a.root.Open(rec.CSV)
+		err := func() error {
+			f, err := openSweepInput(a.root, rec.CSV)
 			if err != nil {
 				return err
 			}
@@ -859,22 +890,9 @@ func (a *sweepArtifacts) finishRun() (string, error) {
 			}
 		}()
 		if err != nil {
-			return "", err
+			return err
 		}
 	}
 	w.Flush()
-	if err = w.Error(); err != nil {
-		return "", err
-	}
-	name := "dependencies.csv"
-	if status == "partial" {
-		name = "dependencies_PARTIAL.csv"
-	}
-	if err = p.publish(name, false); err != nil {
-		return "", err
-	}
-	if err = a.writeRunManifest(status, name, true); err != nil {
-		return "", err
-	}
-	return name, nil
+	return w.Error()
 }

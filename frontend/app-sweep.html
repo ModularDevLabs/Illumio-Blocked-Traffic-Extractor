@@ -147,10 +147,18 @@
                     <label class="field mt-3">Previous sweep folder on this computer
                         <input id="resumeFrom" type="text" placeholder="Full path to the previous sweep folder" autocomplete="off" spellcheck="false">
                     </label>
-                    <label class="field mt-3">Output location for resumed results (optional)
-                        <input id="resumeOutput" type="text" placeholder="Existing folder on a drive with enough free space" autocomplete="off" spellcheck="false" aria-describedby="resumeOutputHelp">
+                    <label class="controls mt-3 text-sm font-semibold">
+                        <input id="resumeInPlace" type="checkbox" autocomplete="off" aria-describedby="resumeInPlaceHelp">
+                        Resume in the same folder
                     </label>
-                    <p id="resumeOutputHelp" class="muted text-sm">Leave blank to create a new folder next to the original. To use another drive, enter an existing absolute folder path outside any saved sweep.</p>
+                    <p id="resumeInPlaceHelp" class="muted mt-2 text-sm">For sweeps saved by RC9 or later, reuse completed reports without copying them. Leave unchecked to keep the original folder unchanged.</p>
+                    <p id="resumeInPlaceNotice" class="notice mt-2 text-sm" hidden>Close any other extractor using this folder and close its CSVs. Partial app reports and the sweep summary may be rebuilt. Keep space free for working files and new traffic.</p>
+                    <div id="resumeCopyOptions">
+                        <label class="field mt-3">Output location for resumed results (optional)
+                            <input id="resumeOutput" type="text" placeholder="Existing folder on a drive with enough free space" autocomplete="off" spellcheck="false" aria-describedby="resumeOutputHelp">
+                        </label>
+                        <p id="resumeOutputHelp" class="muted text-sm">Leave blank to create a new folder next to the original. To use another drive, enter an existing absolute folder path outside any saved sweep. Allow space for a copy of verified results, working files and new traffic.</p>
+                    </div>
                     <div class="controls mt-3">
                         <button type="button" id="previewResume" class="action" disabled>Preview saved sweep</button>
                         <span id="previewStatus" class="muted text-sm" role="status"></span>
@@ -180,7 +188,7 @@
                             <label><input type="checkbox" id="confirmLegacy"> I confirm that this folder came from the PCE and organization shown above, and the original sweep has stopped.</label>
                         </div>
                     </section>
-                    <p class="muted mt-2 text-sm">Resume keeps the original UTC dates, application list and exclusions. Keep the whole original folder intact; the chosen output drive needs space for a copy of verified results, working files and remaining traffic.</p>
+                    <p class="muted mt-2 text-sm">Resume keeps the original UTC dates, application list and exclusions. Keep all files from the original sweep together.</p>
                 </fieldset>
                 <fieldset id="freshFields" class="sweep-fields mt-4">
                     <label class="field">End date (UTC, inclusive)

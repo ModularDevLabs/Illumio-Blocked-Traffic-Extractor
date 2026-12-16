@@ -327,19 +327,21 @@ function makeSweepPicker($, onChange) {
     }
     function reviewed() {
         return preview && preview.profile === $('profile').value && preview.folder === $('resumeFrom').value.trim() &&
-            preview.output === $('resumeOutput').value.trim() &&
+            preview.inPlace === $('resumeInPlace').checked && (preview.inPlace || preview.output === $('resumeOutput').value.trim()) &&
             (!preview.legacy || $('confirmLegacy').checked);
     }
     async function previewSavedSweep() {
         if ($('previewResume').disabled || !resuming()) return;
         forgetPreview();
-        const version = previewGeneration, profile = $('profile').value, folder = $('resumeFrom').value.trim(), output = $('resumeOutput').value.trim();
+        const version = previewGeneration, profile = $('profile').value, folder = $('resumeFrom').value.trim();
+        const inPlace = $('resumeInPlace').checked, output = inPlace ? '' : $('resumeOutput').value.trim();
+        const locationFields = inPlace ? {in_place:true} : output ? {output_parent:output} : {};
         const controller = new AbortController(); previewRequest = controller; updateControls();
         const timeout = setTimeout(() => controller.abort(), 15 * 60 * 1000);
         show('actionNotice', ''); show('previewStatus', 'Checking the saved sweep…');
         try {
             const res = await fetch('/api/app-sweep/resume/preview', {method:'POST', headers:{'Content-Type':'application/json'},
-                cache:'no-store', signal:controller.signal, body:JSON.stringify({profile_name:profile, resume_from:folder, ...(output && {output_parent:output})})});
+                cache:'no-store', signal:controller.signal, body:JSON.stringify({profile_name:profile, resume_from:folder, ...locationFields})});
             const data = await res.json().catch(() => null);
             if (version !== previewGeneration) return;
             if (!res.ok) throw new Error(data?.error || 'The local extractor returned HTTP ' + res.status + '.');
@@ -355,13 +357,20 @@ function makeSweepPicker($, onChange) {
             $('resumeScope').textContent = target + ' · ' + data.start_date + ' through ' + data.end_date + ' UTC' +
                 (typeof data.include_detail === 'boolean' ? ' · ' + (data.include_detail ? 'Detailed traffic CSVs' : 'Dependency summaries') : '');
             $('resumeFilters').textContent = 'Excluded sources: ' + (data.exclude_src || 'none') + ' · Excluded destinations: ' + (data.exclude_dst || 'none');
-            if (output && !data.output_parent) throw new Error('The extractor did not confirm the selected output location.');
-            $('resumeTarget').textContent = data.output_parent ? 'New results will be written in a new folder under: ' + data.output_parent : 'New results will be saved alongside the original sweep.';
+            if (inPlace) {
+                if (data.in_place !== true || data.legacy_confirmation_required || typeof data.source_dir !== 'string' || !data.source_dir.trim())
+                    throw new Error('The extractor did not confirm a same-folder resume. Use a new folder instead.');
+                $('resumeTarget').textContent = 'Resume in the same folder: ' + data.source_dir;
+            } else {
+                if ((data.in_place !== undefined && data.in_place !== false) || (output && !data.output_parent))
+                    throw new Error('The extractor did not confirm the selected output location.');
+                $('resumeTarget').textContent = data.output_parent ? 'New results will be written in a new folder under: ' + data.output_parent : 'New results will be saved alongside the original sweep.';
+            }
             $('resumeCounts').textContent = data.apps_total.toLocaleString() + ' applications · ' + data.reusable_directions.toLocaleString() +
                 ' of ' + data.directions_total.toLocaleString() + ' directions are candidates for reuse. Saved files are validated before reuse.';
             show('resumeWarnings', Array.isArray(data.warnings) ? data.warnings.filter(s=>typeof s === 'string').join(' ') : '');
             $('legacyConfirmation').hidden = !data.legacy_confirmation_required;
-            preview = {profile,folder,output,token:data.resume_token,legacy:data.legacy_confirmation_required,choices:[],skips:new Set()};
+            preview = {profile,folder,inPlace,output,locationFields,source:data.source_dir,token:data.resume_token,legacy:data.legacy_confirmation_required,choices:[],skips:new Set()};
             renderSkipChoices(data.skip_candidates ?? []);
             $('resumePreview').hidden = false; show('previewStatus','Preview ready.');
         } catch (err) {
@@ -376,14 +385,17 @@ function makeSweepPicker($, onChange) {
     }
     function updateControls() {
         const active = !!state?.running || ['discovering','running','waiting_for_pce','cancelling'].includes(state?.status);
-        const resume = resuming();
+        const resume = resuming(), inPlace = resume && $('resumeInPlace').checked;
         $('startBtn').disabled = pending || !reachable || active || !$('profile').value ||
             !SweepView.concurrency($('concurrency').value) || (resume ? !reviewed() :
                 !$('savePath').value.trim() || !SweepView.range($('endDate').value) || picker.blocked());
-        $('startBtn').textContent = resume ? 'Resume sweep' : 'Start 30-day sweep';
+        $('startBtn').textContent = inPlace ? 'Resume in the same folder' : resume ? 'Resume sweep' : 'Start 30-day sweep';
         $('runFields').disabled = active || pending;
         $('resumeFields').hidden = !resume;
         $('resumeFields').disabled = !resume || active || pending;
+        $('resumeCopyOptions').hidden = inPlace;
+        $('resumeOutput').disabled = inPlace;
+        $('resumeInPlaceNotice').hidden = !inPlace;
         $('previewResume').disabled = !resume || active || pending || !reachable || !!previewRequest || !$('profile').value || !$('resumeFrom').value.trim();
         $('freshFields').hidden = $('scopeFields').hidden = $('freshOptions').hidden = resume;
         $('freshFields').disabled = $('scopeFields').disabled = active || pending || resume;
@@ -562,6 +574,7 @@ function makeSweepPicker($, onChange) {
     $('detail').addEventListener('change', updateControls);
     $('sweepMode').addEventListener('change', () => { forgetPreview(); show('actionNotice',''); updateControls(); });
     $('resumeFrom').addEventListener('input', () => { forgetPreview(); updateControls(); });
+    $('resumeInPlace').addEventListener('change', () => { forgetPreview(); show('actionNotice',''); updateControls(); });
     $('resumeOutput').addEventListener('input', () => { forgetPreview(); updateControls(); });
     $('previewResume').addEventListener('click', previewSavedSweep);
     $('skipSearch').addEventListener('input', filterSkipChoices);
@@ -589,11 +602,15 @@ function makeSweepPicker($, onChange) {
         if (resuming()) {
             if (!reviewed()) return;
             const skipped = [...preview.skips];
-            if (skipped.length && !window.confirm('Skip remaining inbound and outbound queries for ' + skipped.length.toLocaleString() +
-                ' selected application(s) this run? Saved windows are kept. Skipped intervals will be marked missing.')) return;
+            const prompts = [];
+            if (preview.inPlace) prompts.push('Resume in the same folder?\n' + preview.source +
+                '\n\nCompleted reports stay in place. Partial app reports and the sweep summary may be replaced. Close other extractors using this folder and close its CSVs before continuing.');
+            if (skipped.length) prompts.push('Skip remaining inbound and outbound queries for ' + skipped.length.toLocaleString() +
+                ' selected application(s) this run? Saved windows are kept. Skipped intervals will be marked missing.');
+            if (prompts.length && !window.confirm(prompts.join('\n\n'))) return;
             const body = {profile_name:preview.profile,resume_from:preview.folder,resume_token:preview.token,
                 ...(skipped.length && {skip_app_hrefs:skipped}),
-                ...(preview.output && {output_parent:preview.output}),
+                ...preview.locationFields,
                 confirm_legacy:preview.legacy && $('confirmLegacy').checked,concurrency:SweepView.concurrency($('concurrency').value)};
             forgetPreview();
             action('resume',body); return;

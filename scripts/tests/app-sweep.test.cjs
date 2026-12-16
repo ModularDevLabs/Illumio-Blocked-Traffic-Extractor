@@ -200,6 +200,66 @@ test('resume previews are bound to the selected folder and profile; only reviewe
   assert.equal(get('confirmLegacy').checked,false);assert.equal(get('resumePreview').hidden,true);assert.equal(get('startBtn').disabled,true);
 });
 
+test('same-folder resume requires an explicit matching preview and confirmation, and never sends an output parent',async()=>{
+  const {document,get,window}=fakeDOM(), previews=[], starts=[], prompts=[];
+  const toggle=html.match(/<input[^>]*id="resumeInPlace"[^>]*>/)[0];
+  assert.doesNotMatch(toggle,/\bchecked\b/);
+  let accept=false;
+  window.confirm=message=>{prompts.push(message);return accept;};
+  const reply=data=>({ok:true,status:200,json:async()=>data});
+  const seed={resume_token:'bound',in_place:true,source_dir:'/resolved/old',legacy_confirmation_required:false,
+    start_date:'2026-01-10',end_date:'2026-02-08',apps_total:1,directions_total:2,reusable_directions:1,
+    skip_candidates:[{app:'Accounts',label_href:'/labels/1',started:true}]};
+  const fetch=async(url,opts={})=>{
+    const route=new URL(url,'http://localhost').pathname;
+    if(route==='/api/profiles/get')return reply({A:{pce_url:'https://one.test',org_id:'3'}});
+    if(route==='/api/app-sweep/status')return reply({running:false,status:'idle'});
+    if(route==='/api/discovery/cached')return {ok:true,status:204};
+    if(route==='/api/app-sweep/resume/preview')return new Promise(resolve=>previews.push({body:JSON.parse(opts.body),resolve,signal:opts.signal}));
+    if(route==='/api/app-sweep/resume'){starts.push(JSON.parse(opts.body));return reply({running:true,status:'running',run_id:'resumed'});}
+    assert.fail(route);
+  };
+  get('concurrency').value='2';
+  vm.runInNewContext(code,{document,window,fetch,location:{origin:'http://localhost'},URL,URLSearchParams,AbortController,Option,
+    Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},sessionStorage:{getItem(){return '';}},setTimeout:()=>1,clearTimeout(){}});
+  await settle();
+  const fire=(id,type)=>get(id).dispatchEvent({type,preventDefault(){}});
+  const setMode=on=>{get('resumeInPlace').checked=on;fire('resumeInPlace','change');};
+  const check=async data=>{const ready=fire('previewResume','click');previews.at(-1).resolve(reply(data));await ready;};
+  get('sweepMode').value='resume';fire('sweepMode','change');
+  get('resumeFrom').value='/old';fire('resumeFrom','input');
+  get('resumeOutput').value='/alternate';fire('resumeOutput','input');
+  assert.equal(get('resumeOutput').disabled,false);
+  const late=fire('previewResume','click'); setMode(true);
+  assert.equal(previews[0].signal.aborted,true);
+  assert.equal(get('resumeOutput').disabled,true);assert.equal(get('resumeCopyOptions').hidden,true);
+  assert.equal(get('resumeInPlaceNotice').hidden,false);
+  for(const invalid of [{in_place:undefined},{in_place:false},{source_dir:''},{source_dir:undefined},{legacy_confirmation_required:true}]) {
+    await check({...seed,...invalid});
+    assert.match(get('previewStatus').textContent,/did not confirm/);
+    assert.equal(get('startBtn').disabled,true);
+  }
+  await check(seed);
+  assert.equal(get('startBtn').disabled,false);
+  setMode(false);
+  assert.equal(get('resumeOutput').disabled,false);assert.equal(get('resumePreview').hidden,true);
+  assert.equal(get('startBtn').disabled,true);
+  await check({...seed,output_parent:'/alternate'});
+  assert.equal(get('startBtn').disabled,true);
+  setMode(true); await check(seed);
+  previews[0].resolve(reply({...seed,in_place:false,output_parent:'/alternate',resume_token:'stale'}));await late;
+  assert.deepEqual(previews.at(-1).body,{profile_name:'A',resume_from:'/old',in_place:true});
+  assert.match(get('resumeTarget').textContent,/same folder: \/resolved\/old/);
+  assert.match(get('startBtn').textContent,/same folder/);
+  fire('runForm','submit');await settle();
+  assert.equal(starts.length,0);assert.match(prompts[0],/same folder\?\n\/resolved\/old/);
+  const skip=get('skipChoices').children[0].children[0];
+  skip.checked=true;skip.dispatchEvent({type:'change'});
+  accept=true;fire('runForm','submit');await settle();
+  assert.match(prompts[1],/Skip remaining inbound and outbound queries for 1/);
+  assert.deepEqual(starts,[{profile_name:'A',resume_from:'/old',in_place:true,resume_token:'bound',skip_app_hrefs:['/labels/1'],confirm_legacy:false,concurrency:2}]);
+});
+
 test('resume skips use selected label IDs, preserve filtered choices and never carry over to another preview',async()=>{
   const {document,get,window}=fakeDOM(), starts=[];
   let confirmation=false, poll;
