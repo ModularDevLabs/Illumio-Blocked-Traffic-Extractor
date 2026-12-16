@@ -140,12 +140,13 @@ func verifySweepResumePlan(src *sweepResumeInput, live []illumio.Label, filters 
 }
 
 type sweepResumeRequest struct {
-	Profile       string `json:"profile_name"`
-	From          string `json:"resume_from"`
-	OutputParent  string `json:"output_parent,omitempty"`
-	Token         string `json:"resume_token"`
-	ConfirmLegacy bool   `json:"confirm_legacy"`
-	Concurrency   int    `json:"concurrency"`
+	Profile       string   `json:"profile_name"`
+	From          string   `json:"resume_from"`
+	OutputParent  string   `json:"output_parent,omitempty"`
+	Token         string   `json:"resume_token"`
+	ConfirmLegacy bool     `json:"confirm_legacy"`
+	Concurrency   int      `json:"concurrency"`
+	SkipAppHrefs  []string `json:"skip_app_hrefs,omitempty"`
 }
 
 func sweepPreviewToken(src *sweepResumeInput, cfg Config, output string) string {
@@ -204,13 +205,18 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 		req.Folder, req.resumeParent = dest.Name(), dest
 		token := sweepPreviewToken(src, cfg, req.Folder)
 		if preview {
+			candidates, err := src.skippableApps(r.Context(), nil)
+			if err != nil {
+				writeJSONError(w, 400, "Could not check unfinished applications: "+err.Error())
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"resume_token": token, "legacy_confirmation_required": src.Resume == nil, "profile_name": req.Profile, "pce_url": cfg.PCEURL, "org_id": cfg.OrgID,
 				"start_date": src.Start.UTC().Format(time.DateOnly), "end_date": src.End.UTC().AddDate(0, 0, -1).Format(time.DateOnly),
 				"apps_total": len(src.Apps), "directions_total": len(src.Directions), "reusable_directions": src.Candidates, "include_detail": req.Detail,
 				"exclude_src": describeSweepExclusions(req.ExcludeSrc, req.ExcludeSrcObjects), "exclude_dst": describeSweepExclusions(req.ExcludeDst, req.ExcludeDstObjects),
-				"source_dir": src.root.Name(), "output_parent": req.Folder, "status": src.Status,
+				"source_dir": src.root.Name(), "output_parent": req.Folder, "status": src.Status, "skip_candidates": candidates,
 			})
 			return
 		}
@@ -221,6 +227,15 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 		if src.Resume == nil && !input.ConfirmLegacy {
 			writeJSONError(w, 400, "confirm this is the same PCE and organization used for the older sweep")
 			return
+		}
+		if len(input.SkipAppHrefs) > 0 {
+			if _, err := src.skippableApps(r.Context(), input.SkipAppHrefs); err != nil {
+				writeJSONError(w, 400, "Could not skip applications: "+err.Error())
+				return
+			}
+			// One-run instruction only. This is not an endpoint exclusion and
+			// must not be added to the saved scope or future resume defaults.
+			req.SkipAppHrefs = input.SkipAppHrefs
 		}
 		if m.launch(w, req, cfg, src.Start.UTC(), src.End.UTC(), src) {
 			owned = false

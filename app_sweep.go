@@ -23,6 +23,7 @@ import (
 
 type appSweepRequest struct {
 	resumeParent          *os.Root              // owned by the worker after a successful launch
+	SkipAppHrefs          []string              `json:"-"` // validated by the resume endpoint, never part of the filter
 	Profile               string                `json:"profile_name"`
 	EndDate               string                `json:"end_date"`
 	Folder                string                `json:"save_path"`
@@ -40,9 +41,11 @@ type appSweepRequest struct {
 const maxSweepConcurrency = 3
 
 type sweepActiveQuery struct {
-	App       string `json:"app"`
-	Direction string `json:"direction"`
-	index     int    // Distinguish different label hrefs with identical names.
+	App           string `json:"app"`
+	Direction     string `json:"direction"`
+	LabelHref     string `json:"label_href"`
+	SkipRequested bool   `json:"skip_requested"`
+	Saving        bool   `json:"saving,omitempty"`
 }
 
 type sweepDownload struct {
@@ -65,6 +68,8 @@ type appSweepStatus struct {
 	Direction             string             `json:"current_direction"`
 	AppsTotal             int                `json:"apps_total"`
 	AppsDone              int                `json:"apps_done"`
+	SkippedApps           int                `json:"skipped_apps"`
+	SkipWarnings          []string           `json:"skip_warnings,omitempty"`
 	DirectionsDone        int                `json:"directions_done"`
 	Order                 string             `json:"order"`
 	Concurrency           int                `json:"concurrency"`
@@ -97,6 +102,8 @@ type appSweepManager struct {
 	inspecting   bool
 	status       appSweepStatus
 	cancel       context.CancelFunc
+	skips        map[string]bool
+	queries      map[string]context.CancelCauseFunc
 	done         chan struct{}
 	downloadRoot *os.Root
 	allowed      map[string]bool
@@ -129,6 +136,7 @@ func (m *appSweepManager) register(mux *http.ServeMux) {
 		}
 	})
 	mux.HandleFunc("/api/app-sweep/start", m.start)
+	mux.HandleFunc("/api/app-sweep/skip", m.skipApp)
 	mux.HandleFunc("/api/app-sweep/resume/preview", m.resumeHandler(true))
 	mux.HandleFunc("/api/app-sweep/resume", m.resumeHandler(false))
 	mux.HandleFunc("/api/app-sweep/status", func(w http.ResponseWriter, r *http.Request) {
@@ -186,6 +194,7 @@ func (m *appSweepManager) snapshot(id string, offset int) appSweepStatus {
 	s.ArtifactCount = len(s.Artifacts)
 	s.Artifacts = append([]sweepDownload{}, s.Artifacts[offset:]...)
 	s.ActiveQueries = append([]sweepActiveQuery{}, s.ActiveQueries...)
+	s.SkipWarnings = slices.Clone(s.SkipWarnings)
 	return s
 }
 
@@ -274,6 +283,12 @@ func (m *appSweepManager) launch(w http.ResponseWriter, req appSweepRequest, cfg
 	done := make(chan struct{})
 	m.done = done
 	m.status = appSweepStatus{Running: true, Status: "discovering", RunID: rand.Text(), Profile: req.Profile, StartDate: start.Format(time.DateOnly), EndDate: end.AddDate(0, 0, -1).Format(time.DateOnly), Message: "Loading application labels from the selected profile."}
+	m.skips = make(map[string]bool, len(req.SkipAppHrefs))
+	for _, href := range req.SkipAppHrefs {
+		m.skips[href] = true
+	}
+	m.queries = make(map[string]context.CancelCauseFunc)
+	m.status.SkippedApps = len(m.skips)
 	m.status.Order = req.Order
 	m.status.Concurrency = req.Concurrency
 	m.status.Detail = req.Detail
@@ -351,22 +366,34 @@ func (m *appSweepManager) reportOutage(wait sweepOutageStatus) {
 	})
 }
 
-func (m *appSweepManager) trackDirection(q sweepActiveQuery) func() {
+func (m *appSweepManager) trackDirection(ctx context.Context, q sweepActiveQuery) (context.Context, func()) {
+	queryCtx, cancel := context.WithCancelCause(ctx)
 	m.update(func(s *appSweepStatus) {
+		m.queries[q.LabelHref] = cancel
+		if m.skips[q.LabelHref] {
+			q.SkipRequested = true
+			cancel(errSkipSweepApp)
+		}
 		s.ActiveQueries = append(s.ActiveQueries, q)
 		s.App, s.Direction = s.ActiveQueries[0].App, s.ActiveQueries[0].Direction
 		if s.Status != "cancelling" && s.Status != "waiting_for_pce" {
-			s.Message = "Querying " + q.App + " as " + q.Direction + "."
+			if q.SkipRequested {
+				s.Message = "Keeping saved results for " + q.App + " and skipping its unfinished queries."
+			} else {
+				s.Message = "Querying " + q.App + " as " + q.Direction + "."
+			}
 		}
 	})
-	return func() {
+	return queryCtx, func() {
 		m.update(func(s *appSweepStatus) {
-			s.ActiveQueries = slices.DeleteFunc(s.ActiveQueries, func(v sweepActiveQuery) bool { return v == q })
+			delete(m.queries, q.LabelHref)
+			s.ActiveQueries = slices.DeleteFunc(s.ActiveQueries, func(v sweepActiveQuery) bool { return v.LabelHref == q.LabelHref })
 			s.App, s.Direction = "", ""
 			if len(s.ActiveQueries) > 0 {
 				s.App, s.Direction = s.ActiveQueries[0].App, s.ActiveQueries[0].Direction
 			}
 		})
+		cancel(nil)
 	}
 }
 
@@ -645,7 +672,9 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 			return nil
 		}
 		app := apps[i]
-		untrack := m.trackDirection(sweepActiveQuery{App: app.Value, Direction: direction, index: i})
+		// Only the PCE work uses the skippable context. Restoring previously
+		// committed data and finalizing reports still use the whole-run context.
+		queryCtx, untrack := m.trackDirection(ctx, sweepActiveQuery{App: app.Value, LabelHref: app.Href, Direction: direction})
 		defer untrack()
 		w := a.beginDirection(i, direction)
 		var gaps []ExtractionWindow
@@ -653,6 +682,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		var sinkErr error
 		excluded := filters.excludesAnchor(app, direction)
 		windows := []ExtractionWindow{{Start: start, EndExclusive: end}}
+		var needsFullReplay bool
 		if src != nil {
 			var err error
 			windows, err = src.seedDirection(ctx, w)
@@ -661,6 +691,11 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				return fmt.Errorf("restoring %s (%s): %w", app.Value, direction, err)
 			}
 			capped = len(w.capped) > 0
+			// A spreadsheet-escaped legacy summary can require a full replay
+			// when its raw edge identities can't be verified. Never silently
+			// replace its rows with an empty report on a skip.
+			old := src.Directions[w.slot]
+			needsFullReplay = old.CSV != "" && old.Rows > 0 && len(w.complete) == 0 && !capped
 			m.update(func(s *appSweepStatus) {
 				if !excluded {
 					s.Complete += len(w.complete)
@@ -677,7 +712,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		}
 		var visitErr error
 		for j, gap := range windows {
-			visitErr = runFilteredSweepDirectionWithGate(ctx, gate, app, direction, gap.Start, gap.EndExclusive, filters, client.FetchDayOfTraffic, func(window ExtractionWindow, rows []illumio.TrafficFlow) error {
+			visitErr = runFilteredSweepDirectionWithGate(queryCtx, gate, app, direction, gap.Start, gap.EndExclusive, filters, client.FetchDayOfTraffic, func(window ExtractionWindow, rows []illumio.TrafficFlow) error {
 				if window.Reason != "" && window.RetainedRows == 0 {
 					gaps = append(gaps, window)
 					m.update(func(s *appSweepStatus) { s.Missing++ })
@@ -707,13 +742,29 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				})
 			})
 			if visitErr != nil {
+				skipped := errors.Is(visitErr, context.Canceled) && errors.Is(context.Cause(queryCtx), errSkipSweepApp)
 				for _, pending := range windows[j+1:] {
 					pending.Reason = "sweep stopped: " + visitErr.Error()
+					if skipped {
+						pending.Reason = errSkipSweepApp.Error()
+					}
 					gaps = append(gaps, pending)
+				}
+				m.update(func(s *appSweepStatus) { s.Missing += len(windows) - j - 1 })
+				if skipped && ctx.Err() == nil && sinkErr == nil {
+					if needsFullReplay {
+						note := fmt.Sprintf("%s (%s): older CSV values were ambiguous. Those rows remain in the original folder only. Resume without skipping this app to query missing traffic.", app.Value, direction)
+						for k := range gaps {
+							gaps[k].Reason += " " + note
+						}
+						m.update(func(s *appSweepStatus) { s.SkipWarnings = append(s.SkipWarnings, note) })
+					}
+					visitErr = nil // finish as partial and let this worker take another app
 				}
 				break
 			}
 		}
+		m.savingDirection(app.Href, direction)
 		// A peer may already have hit ENOSPC. Do not expand our committed
 		// archives into another large CSV merely to finalize the cancellation.
 		if diskErr := context.Cause(ctx); isSweepDiskFull(diskErr) {

@@ -200,5 +200,8 @@ async function check(binary, seedBinary) {
         try {await tool?.shutdown();} finally {await close(server);await fs.rm(tmp,{recursive:true,force:true});} // Private mkdtemp fixture only.
     }
 }
-if(process.argv.length!==3 && process.argv.length!==4) {console.error('Usage: node scripts/check_sweep_outage.cjs <RC10 Linux executable> [<RC9 Linux seed executable>]');process.exitCode=2;}
-else check(...process.argv.slice(2).map(s=>path.resolve(s))).catch(e=>{console.error(e);process.exitCode=1;});
+module.exports = {startTool, readHashes, listen, close, poll};
+if (require.main === module) {
+    if(process.argv.length!==3 && process.argv.length!==4) {console.error('Usage: node scripts/check_sweep_outage.cjs <RC10 Linux executable> [<RC9 Linux seed executable>]');process.exitCode=2;}
+    else check(...process.argv.slice(2).map(s=>path.resolve(s))).catch(e=>{console.error(e);process.exitCode=1;});
+}

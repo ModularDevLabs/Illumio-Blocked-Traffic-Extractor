@@ -243,6 +243,7 @@ function makeSweepPicker($, onChange) {
     let profiles = {}, profileRequest = 0, state = null, artifacts = [], page = 0, pending = false;
     let timer, polling = false, epoch = 0, reachable = false;
     let preview = null, previewRequest = null, previewGeneration = 0;
+    let activeKey = '', skipButtons = [];
     const resuming = () => $('sweepMode').value === 'resume';
     const statusNames = {idle:'No sweep running', discovering:'Discovering application labels', running:'Sweep in progress', waiting_for_pce:'Waiting for PCE connection', cancelling:'Stopping sweep…', complete:'Sweep complete', partial:'Sweep finished with incomplete coverage', failed:'Sweep failed', cancelled:'Sweep stopped'};
     function pceWaitNotice(reply) {
@@ -278,7 +279,51 @@ function makeSweepPicker($, onChange) {
         ++previewGeneration; previewRequest?.abort(); previewRequest = null;
         preview = null; $('confirmLegacy').checked = false;
         $('resumePreview').hidden = true; $('legacyConfirmation').hidden = true;
+        $('skipOptions').hidden = true; $('skipOptions').open = false;
+        $('skipSearch').value = ''; $('skipSelectedOnly').checked = false;
+        $('skipChoices').replaceChildren();
         show('previewStatus', ''); show('resumeWarnings', '');
+    }
+    function filterSkipChoices() {
+        if (!preview) return;
+        const term = $('skipSearch').value.trim().toLowerCase();
+        let matches = 0;
+        for (const {row,search,checkbox} of preview.choices) {
+            row.hidden = ($('skipSelectedOnly').checked && !checkbox.checked) || !search.includes(term);
+            if (!row.hidden) matches++;
+        }
+        const selected = preview.skips.size;
+        $('skipCount').textContent = selected.toLocaleString() + ' selected';
+        $('clearSkips').disabled = !selected;
+        $('skipChoices').hidden = !matches;
+        $('skipMatches').textContent = matches ? matches.toLocaleString() + ' shown · Started apps first' : 'No matching applications.';
+    }
+    function renderSkipChoices(candidates) {
+        if (!Array.isArray(candidates)) throw new Error('Invalid list of unfinished applications; preview again.');
+        if (!candidates.length) return;
+        const ids = new Set();
+        for (const app of candidates) {
+            if (!app || typeof app.label_href !== 'string' || !app.label_href.trim() || ids.has(app.label_href) ||
+                typeof app.app !== 'string' || !app.app.trim()) throw new Error('Invalid list of unfinished applications; preview again.');
+            ids.add(app.label_href);
+        }
+        const current = preview;
+        candidates.sort((a,b) => Number(!!b.started) - Number(!!a.started) || a.app.localeCompare(b.app));
+        for (const app of candidates) {
+            const row = document.createElement('label'), checkbox = document.createElement('input'), caption = document.createElement('span');
+            checkbox.type = 'checkbox';
+            checkbox.addEventListener('change', () => {
+                if (preview !== current) return;
+                if (checkbox.checked) current.skips.add(app.label_href); else current.skips.delete(app.label_href);
+                filterSkipChoices();
+            });
+            caption.textContent = [app.app, app.started ? 'Started' : 'Not started', app.has_checkpoints ? 'Saved checkpoints' : '',
+                app.capped_windows ? 'Capped results' : '', app.label_href].filter(Boolean).join(' · ');
+            row.append(checkbox,caption); $('skipChoices').append(row);
+            current.choices.push({row,checkbox,search:(app.app + ' ' + app.label_href).toLowerCase()});
+        }
+        $('skipOptions').hidden = false;
+        filterSkipChoices();
     }
     function reviewed() {
         return preview && preview.profile === $('profile').value && preview.folder === $('resumeFrom').value.trim() &&
@@ -313,13 +358,17 @@ function makeSweepPicker($, onChange) {
             if (output && !data.output_parent) throw new Error('The extractor did not confirm the selected output location.');
             $('resumeTarget').textContent = data.output_parent ? 'New results will be written in a new folder under: ' + data.output_parent : 'New results will be saved alongside the original sweep.';
             $('resumeCounts').textContent = data.apps_total.toLocaleString() + ' applications · ' + data.reusable_directions.toLocaleString() +
-                ' of ' + data.directions_total.toLocaleString() + ' directions are candidates for reuse. Files are validated on resume; unfinished work still needs to be queried.';
+                ' of ' + data.directions_total.toLocaleString() + ' directions are candidates for reuse. Saved files are validated before reuse.';
             show('resumeWarnings', Array.isArray(data.warnings) ? data.warnings.filter(s=>typeof s === 'string').join(' ') : '');
             $('legacyConfirmation').hidden = !data.legacy_confirmation_required;
-            preview = {profile,folder,output,token:data.resume_token,legacy:data.legacy_confirmation_required};
+            preview = {profile,folder,output,token:data.resume_token,legacy:data.legacy_confirmation_required,choices:[],skips:new Set()};
+            renderSkipChoices(data.skip_candidates ?? []);
             $('resumePreview').hidden = false; show('previewStatus','Preview ready.');
         } catch (err) {
-            if (version === previewGeneration) show('previewStatus', 'Could not preview this sweep: ' + (err.name === 'AbortError' ? 'timed out checking the saved files.' : err.message));
+            if (version === previewGeneration) {
+                preview = null;
+                show('previewStatus', 'Could not preview this sweep: ' + (err.name === 'AbortError' ? 'timed out checking the saved files.' : err.message));
+            }
         } finally {
             clearTimeout(timeout);
             if (version === previewGeneration) { previewRequest = null; updateControls(); }
@@ -342,6 +391,7 @@ function makeSweepPicker($, onChange) {
         $('keepDirectionalDetail').disabled = active || pending || resume || !$('detail').checked;
         $('cancelBtn').hidden = !active;
         $('cancelBtn').disabled = pending || !reachable || state?.status === 'cancelling';
+        for (const button of skipButtons) button.disabled = pending || !reachable || state?.status === 'cancelling';
     }
     function updateRange() {
         const range = SweepView.range($('endDate').value);
@@ -381,19 +431,38 @@ function makeSweepPicker($, onChange) {
     function renderActiveQueries(reply, limit) {
         const queries = !reply.running ? [] : Array.isArray(reply.active_queries) ? reply.active_queries :
             reply.current_app ? [{app:reply.current_app, direction:reply.current_direction}] : [];
-        const list = $('activeQueries');
-        list.replaceChildren();
-        for (const query of queries) {
-            const item = document.createElement('li');
-            item.textContent = [query.app, SweepView.direction(query.direction)].filter(Boolean).join(' · ');
-            list.appendChild(item);
+        // Preserve keyboard focus and the click target during status polling.
+        const key = JSON.stringify([reply.run_id,queries]);
+        if (activeKey !== key) {
+            activeKey = key; skipButtons = [];
+            const list = $('activeQueries');
+            list.replaceChildren();
+            for (const query of queries) {
+                const item = document.createElement('li');
+                item.textContent = [query.app, SweepView.direction(query.direction), query.label_href,
+                    query.skip_requested ? 'Skip requested · keeping saved results' : '',
+                    query.saving ? 'Saving files' : ''].filter(Boolean).join(' · ');
+                if (reply.run_id && query.label_href && !query.skip_requested && !(query.saving && query.direction === 'destination')) {
+                    const button = document.createElement('button');
+                    button.type = 'button'; button.className = 'action'; button.textContent = 'Skip app';
+                    button.setAttribute('aria-label','Skip remaining queries for ' + query.app + ' · ' + query.label_href);
+                    button.addEventListener('click', () => {
+                        if (button.disabled || activeKey !== key || !reachable || pending) return;
+                        if (window.confirm('Skip remaining inbound and outbound queries for ' + query.app + ' (' + query.label_href + ') this run?\n\nSaved windows stay in the results. Unfinished intervals will be marked missing. The app may still appear in other apps’ traffic.')) {
+                            action('skip', {run_id:reply.run_id, label_href:query.label_href});
+                        }
+                    });
+                    item.append(button); skipButtons.push(button);
+                }
+                list.appendChild(item);
+            }
         }
         $('activeQueryStatus').hidden = !reply.running;
         $('activeQueryCount').textContent = reply.running ? (reply.status === 'waiting_for_pce' ? 'Assigned directions: ' : 'Active directions: ') + queries.length + (limit ? ' of ' + limit + ' slots' : '') : '';
     }
     function accept(reply, cursor) {
         const previousRun = state?.run_id;
-        if (previousRun !== reply.run_id) { page = 0; $('search').value = ''; }
+        if (previousRun !== reply.run_id) { page = 0; $('search').value = ''; show('skipNotice',''); }
         const oldFiles = artifacts;
         artifacts = SweepView.mergeArtifacts(artifacts, reply, cursor);
         state = reply;
@@ -417,6 +486,9 @@ function makeSweepPicker($, onChange) {
             done.toLocaleString() + ' of ' + total.toLocaleString() + ' applications processed in both directions'].join(' · ');
         show('resumeProgress', reply.reused_directions || reply.reused_windows ?
             'Reused from disk: ' + (reply.reused_directions || 0).toLocaleString() + ' directions · ' + (reply.reused_windows || 0).toLocaleString() + ' windows.' : '');
+        show('skipProgress',reply.skipped_apps ? 'Apps selected to skip this run: ' + reply.skipped_apps.toLocaleString() +
+            '. Verified windows are kept. Skipped intervals are missing, not zero traffic.' +
+            (reply.skip_warnings?.length ? ' ' + reply.skip_warnings.join(' ') : '') : '');
         renderActiveQueries(reply, limit);
         const progress = $('appProgress');
         progress.max = Math.max(1, total * 2);
@@ -455,7 +527,8 @@ function makeSweepPicker($, onChange) {
     }
     async function action(path, body) {
         if (pending) return;
-        ++epoch; pending = true; clearTimeout(timer); updateControls(); show('actionNotice', '');
+        const notice = path === 'skip' ? 'skipNotice' : 'actionNotice';
+        ++epoch; pending = true; clearTimeout(timer); updateControls(); show(notice, '');
         try {
             const result = await request('/api/app-sweep/' + path, body);
             accept(result, null);
@@ -463,8 +536,8 @@ function makeSweepPicker($, onChange) {
             if (err.name === 'AbortError' || err instanceof TypeError) {
                 reachable = false;
                 $('activeQueryStatus').hidden = true;
-                show('actionNotice', 'The request could not be confirmed. Checking the current run before you try again…');
-            } else show('actionNotice', err.message);
+                show(notice, 'The request could not be confirmed. Checking the current run before you try again…');
+            } else show(notice, err.message);
         } finally {
             pending = false; updateControls(); schedule(0);
         }
@@ -491,6 +564,14 @@ function makeSweepPicker($, onChange) {
     $('resumeFrom').addEventListener('input', () => { forgetPreview(); updateControls(); });
     $('resumeOutput').addEventListener('input', () => { forgetPreview(); updateControls(); });
     $('previewResume').addEventListener('click', previewSavedSweep);
+    $('skipSearch').addEventListener('input', filterSkipChoices);
+    $('skipSearch').addEventListener('keydown', event => { if (event.key === 'Enter') event.preventDefault(); });
+    $('skipSelectedOnly').addEventListener('change', filterSkipChoices);
+    $('clearSkips').addEventListener('click', () => {
+        if (!preview) return;
+        for (const {checkbox} of preview.choices) checkbox.checked = false;
+        preview.skips.clear(); $('skipSelectedOnly').checked = false; filterSkipChoices();
+    });
     $('confirmLegacy').addEventListener('change', updateControls);
     $('profile').addEventListener('change', () => {
         forgetPreview();
@@ -507,7 +588,11 @@ function makeSweepPicker($, onChange) {
         if ($('startBtn').disabled) return;
         if (resuming()) {
             if (!reviewed()) return;
+            const skipped = [...preview.skips];
+            if (skipped.length && !window.confirm('Skip remaining inbound and outbound queries for ' + skipped.length.toLocaleString() +
+                ' selected application(s) this run? Saved windows are kept. Skipped intervals will be marked missing.')) return;
             const body = {profile_name:preview.profile,resume_from:preview.folder,resume_token:preview.token,
+                ...(skipped.length && {skip_app_hrefs:skipped}),
                 ...(preview.output && {output_parent:preview.output}),
                 confirm_legacy:preview.legacy && $('confirmLegacy').checked,concurrency:SweepView.concurrency($('concurrency').value)};
             forgetPreview();

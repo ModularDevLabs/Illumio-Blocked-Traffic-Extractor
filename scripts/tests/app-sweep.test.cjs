@@ -200,6 +200,88 @@ test('resume previews are bound to the selected folder and profile; only reviewe
   assert.equal(get('confirmLegacy').checked,false);assert.equal(get('resumePreview').hidden,true);assert.equal(get('startBtn').disabled,true);
 });
 
+test('resume skips use selected label IDs, preserve filtered choices and never carry over to another preview',async()=>{
+  const {document,get,window}=fakeDOM(), starts=[];
+  let confirmation=false, poll;
+  window.confirm=() => confirmation;
+  const seed={resume_token:'preview',legacy_confirmation_required:false,start_date:'2026-01-10',end_date:'2026-02-08',
+    apps_total:4,directions_total:8,reusable_directions:3,skip_candidates:[
+      {app:'Billing',label_href:'/labels/2',started:false},
+      {app:'Accounts',label_href:'/labels/3',started:false},
+      {app:'Billing',label_href:'/labels/1',started:true,has_checkpoints:true,capped_windows:2}
+    ]};
+  const fetch=async(url,opts={})=>{
+    const route=new URL(url,'http://localhost').pathname;
+    let data;
+    if (route==='/api/profiles/get') data={A:{pce_url:'https://one.test',org_id:'3'}};
+    else if (route==='/api/app-sweep/status') data={running:false,status:'idle'};
+    else if (route==='/api/discovery/cached') return {ok:true,status:204};
+    else if (route==='/api/app-sweep/resume/preview') data=seed;
+    else if (route==='/api/app-sweep/resume') {
+        starts.push(JSON.parse(opts.body)); data={running:true,status:'running',run_id:'next',skipped_apps:1};
+    } else assert.fail(route);
+    return {ok:true,status:200,json:async()=>data};
+  };
+  get('concurrency').value='2';
+  vm.runInNewContext(code,{document,window,fetch,location:{origin:'http://localhost'},URL,URLSearchParams,AbortController,Option,
+    Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},sessionStorage:{getItem(){return '';}},clearTimeout(){},
+    setTimeout(fn){if(fn.name==='poll') poll=fn;return 1;}});
+  await settle();
+  const fire=(id,type)=>get(id).dispatchEvent({type,preventDefault(){}});
+  get('sweepMode').value='resume';fire('sweepMode','change');
+  get('resumeFrom').value='/old';fire('resumeFrom','input');await fire('previewResume','click');
+  const rows=get('skipChoices').children;
+  assert.equal(rows.length,3); assert.match(rows[0].children[1].textContent,/Billing.*Saved checkpoints.*Capped results.*labels\/1/);
+  const select=row=>{row.children[0].checked=true;row.children[0].dispatchEvent({type:'change'});};
+  select(rows[0]);
+  get('skipSearch').value='/labels/2';fire('skipSearch','input');
+  assert.equal(rows[0].hidden,true); assert.equal(rows[2].hidden,false);
+  select(rows[2]); await poll(); assert.equal(get('skipCount').textContent,'2 selected');
+  fire('clearSkips','click');assert.equal(get('skipCount').textContent,'0 selected');
+  select(rows[2]);
+  get('resumeFrom').value='/different';fire('resumeFrom','input');await fire('previewResume','click');
+  assert.equal(get('skipCount').textContent,'0 selected'); assert.equal(get('skipSearch').value,'');
+  select(get('skipChoices').children[0]);
+  fire('runForm','submit');await settle();assert.equal(starts.length,0);
+  confirmation=true;fire('runForm','submit');await settle();
+  assert.deepEqual(starts,[{profile_name:'A',resume_from:'/different',resume_token:'preview',skip_app_hrefs:['/labels/1'],confirm_legacy:false,concurrency:2}]);
+  assert.match(get('skipProgress').textContent,/this run: 1.*missing/);
+});
+
+test('live skip confirms the exact application, keeps other slots available and rejects stale controls',async()=>{
+  const {document,get,window}=fakeDOM(), submissions=[];
+  const active_queries=[{app:'Billing',label_href:'/labels/2',direction:'source'},{app:'Billing',label_href:'/labels/3',direction:'destination'}];
+  const state={running:true,status:'running',run_id:'one',active_queries,apps_total:2};
+  let poll, confirm=false;
+  window.confirm=text=>{assert.match(text,/inbound and outbound.*\/labels\/3/);return confirm;};
+  const fetch=async(url,opts={})=>{
+      let data={};
+      if(url.startsWith('/api/app-sweep/status')) data=state;
+      else if(url==='/api/app-sweep/skip') {
+          submissions.push(JSON.parse(opts.body));state.skipped_apps=1;active_queries[1].skip_requested=true;data=state;
+      }
+      return {ok:true,status:200,json:async()=>data};
+  };
+  vm.runInNewContext(code,{document,window,fetch,location:{origin:'http://localhost'},URL,URLSearchParams,AbortController,Option,
+      Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},sessionStorage:{getItem(){return '';}},clearTimeout(){},
+      setTimeout(fn){if(fn.name==='poll')poll=fn;return 1;}});
+  await settle();
+  const buttons=()=>get('activeQueries').children.map(row=>row.children[0]);
+  const second=buttons()[1]; await poll(); assert.equal(second,buttons()[1]);
+  second.dispatchEvent({type:'click'});await settle();assert.equal(submissions.length,0);
+  confirm=true;second.dispatchEvent({type:'click'});await settle();
+  assert.deepEqual(submissions,[{run_id:'one',label_href:'/labels/3'}]);
+  assert.equal(buttons()[1],undefined);assert.equal(buttons()[0].disabled,false);
+  assert.match(get('activeQueries').children[1].textContent,/Skip requested/);
+  second.dispatchEvent({type:'click'});await settle();assert.equal(submissions.length,1);
+  const old=buttons()[0];state.run_id='two'; await poll();
+  old.dispatchEvent({type:'click'});await settle();assert.equal(submissions.length,1);
+  active_queries[0].saving=true;active_queries[0].direction='destination';await poll();
+  assert.equal(buttons()[0],undefined);assert.match(get('activeQueries').children[0].textContent,/Saving files/);
+  active_queries[0].direction='source'; await poll(); assert.equal(buttons()[0].disabled,false);
+  state.status='cancelling';await poll();assert.equal(buttons()[0].disabled,true);
+});
+
 test('picker never applies a stale discovery response, silently skips a legacy exclusion, or guesses same-name objects', async () => {
   const {document,get} = fakeDOM(), requests=[];
   const fetch = (url,opts) => new Promise(resolve => requests.push({url,opts,resolve}));

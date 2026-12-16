@@ -88,6 +88,14 @@ Exclusions already saved on a profile are matched against that profile’s list.
 - For estate totals use **`dependencies.csv`** (or **`dependencies_PARTIAL.csv`**), not the sum of the per-app files or the directional exports. For example, Payments → Database appears in both owners' files but belongs to the source view in the estate report. Incoming traffic from a source with no discovered app can be included from the destination view. Ambiguous attribution stays visible in the individual reports and is flagged in coverage; traffic with no discovered application at either end is outside the sweep.
 - **`sweep-coverage.json`** tracks which app/directions have finished. Each direction's coverage JSON lists complete, capped and missing windows and reports how many rows were available and retained in capped windows. On cancellation, wait for the save confirmation. Completed files remain usable after exit. Restarting the executable does not automatically run any PCE queries. This mode does not replace the dataset currently loaded in Analytics.
 
+#### Skip a slow application (RC12)
+
+- **While running:** In **App Dependencies → Run progress**, click **Skip app** next to the active label and confirm. Only that application's remaining inbound and outbound queries are skipped. The other workers continue in the same folder. The slot moves on after saving existing results, which can take time for large files.
+- **After a stop:** Choose **Resume a previous sweep** and **Preview saved sweep** as described below. Expand **Skip applications this run (optional)**, search for one or more unfinished applications, check them, then click **Resume sweep**. Started applications are listed first. If names repeat, compare the label hrefs. A manual resume creates a separate folder, so allow disk space for recovered data.
+- **To come back later:** Resume from the latest run containing the partial reports, leaving those applications unchecked. Verified windows are reused and missing intervals are eligible for collection. Skip choices apply only to one run.
+
+For example, if one five-minute window was saved at the PCE cap and you skip during the next download, the saved rows stay **capped**. The unfinished download and remaining unqueried intervals are **missing**, not zero traffic. Look for the app's `_PARTIAL.csv` and directional coverage files. Skipping is not an exclusion: other apps' reports can still show this app as a peer. The extractor never automatically skips an app based on its cap count.
+
 #### If a running sweep loses its PCE connection (RC10)
 
 Leave the extractor running. **Waiting for PCE connection** means new query windows are on hold. The extractor automatically retries with backoff, then continues the interrupted application, direction, and time window in the **same run and output folder**. You don't need to click **Resume**. A failed download does not add partial rows to the retry; committed windows and their reports are not copied again. You can still choose **Stop sweep and keep results** if you need to shut down. Invalid credentials, rejected requests, and disk errors are not network outages.
@@ -106,15 +114,15 @@ Stop any extractor still writing there and keep the **entire** set of run folder
 For a fully offline command-line comparison (prints the report; no output files created):
 
 ```powershell
-.\IllumioTrafficTool_v1.6.0-rc.11_Windows.exe --inspect-app-sweeps "$env:USERPROFILE\Documents\CVS\TrafficDependency"
+.\IllumioTrafficTool_v1.6.0-rc.12_Windows.exe --inspect-app-sweeps "$env:USERPROFILE\Documents\CVS\TrafficDependency"
 ```
 
 Anonymous `.pending-…` files are not checkpoints. The comparison reports their disk usage at the top level, but does not read, recover, or delete them. Saved directional data and committed window checkpoints, not anonymous temporary files, determine resume coverage.
 
-#### Resume a sweep after a stop or restart (including RC8, RC9, and RC10)
+#### Resume a sweep after a stop or restart (including RC8 through RC11)
 
 1. **If RC8 is still running:** use **Stop sweep and keep results** and wait for **Sweep stopped** and for the results to finish saving before exiting. Keep the entire `app-dependencies-…` folder together. Do not delete `.pending-…` files, rename CSVs, or move only the per-app reports. If the computer already restarted, leave the folder as you found it.
-2. Launch RC11, open **App Dependencies**, and set **Sweep action → Resume a previous sweep**. Select the saved profile for the **same PCE and organization** and enter the full path to the source run containing `sweep-coverage.json`. Optionally enter a separate existing **Output location for resumed results**, for example `E:\TrafficRecovery`, then click **Preview saved sweep**. Preview does not write any files or submit traffic queries.
+2. Launch RC12, open **App Dependencies**, and set **Sweep action → Resume a previous sweep**. Select the saved profile for the **same PCE and organization** and enter the full path to the source run containing `sweep-coverage.json`. Optionally enter a separate existing **Output location for resumed results**, for example `E:\TrafficRecovery`, then click **Preview saved sweep**. Preview does not write any files or submit traffic queries.
 3. Review the original UTC dates, application count, exclusions, and number of directions that may be reusable. **RC8 did not save the PCE identity**. Confirm the selected PCE and organization only if you know this folder came from them and the original run has stopped. If the folder has no verifiable output, or its original exclusions cannot be safely reconstructed, do not combine it with another sweep.
 4. Check the destination in the preview, choose concurrency and click **Resume sweep**. A manual resume writes a **new run folder** under the selected output location (next to the source by default). It is not an in-place append. The original dates and filters are restored automatically. Finished directions are verified before reuse, including saved five-minute capped windows, which remain partial. **Run progress** shows work reused from disk.
 

@@ -218,7 +218,11 @@ func runFilteredSweepDirectionWithGate(ctx context.Context, gate *sweepOutage, a
 		}
 		if err := visit(cursor, end); err != nil {
 			if !sinkFailed && cursor.Before(endExclusive) {
-				if saveErr := emit(ExtractionWindow{Start: cursor, EndExclusive: endExclusive, Reason: "sweep stopped: " + err.Error()}, nil); saveErr != nil {
+				reason := "sweep stopped: " + err.Error()
+				if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), errSkipSweepApp) {
+					reason = errSkipSweepApp.Error()
+				}
+				if saveErr := emit(ExtractionWindow{Start: cursor, EndExclusive: endExclusive, Reason: reason}, nil); saveErr != nil {
 					return errors.Join(err, saveErr)
 				}
 			}
