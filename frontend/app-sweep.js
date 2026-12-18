@@ -2,11 +2,24 @@ const SweepView = (() => {
     const day = 86400000;
     const dateOnly = time => new Date(time).toISOString().slice(0, 10);
     function yesterday(now = Date.now()) { return dateOnly(now - day); }
-    function range(endDate, now = Date.now()) {
-        const end = endDate || yesterday(now);
-        const time = Date.parse(end + 'T00:00:00Z');
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(end) || !Number.isFinite(time) || dateOnly(time) !== end || end < '0002-01-01' || end > yesterday(now)) return null;
-        return [dateOnly(time - 29 * day), end];
+    const presets = ['1','3','7','14','30','60','90'];
+    function validDate(value) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value < '0002-01-01') return false;
+        const time = Date.parse(value);
+        return Number.isFinite(time) && dateOnly(time) === value;
+    }
+    // ISO date-only strings parse as UTC midnight, including across DST changes.
+    function range(end, length, start, now = Date.now()) {
+        if (!validDate(end) || end > yesterday(now)) return null;
+        if (length !== 'custom') {
+            if (!presets.includes(length)) return null;
+            start = dateOnly(Date.parse(end) - (Number(length) - 1) * day);
+        }
+        if (!validDate(start) || start > end) return null;
+        return {start, end, days:(Date.parse(end) - Date.parse(start)) / day + 1};
+    }
+    function describeRange({start,end,days}) {
+        return start + ' through ' + end + ' UTC (' + days + ' complete day' + (days === 1 ? '' : 's') + ', inclusive)';
     }
     const direction = value => value === 'source' ? 'Source (outbound)' : value === 'destination' ? 'Destination (inbound)' : value === 'both' ? 'Both directions' : String(value || '');
     function artifactURL(value, origin) {
@@ -84,7 +97,7 @@ const SweepView = (() => {
         // A colon may also occur in a literal object name. Never guess which was intended.
         return [...new Set([...literal, ...qualified])];
     }
-    return {yesterday, range, direction, artifactURL, mergeArtifacts, outputPage, preferredProfile, concurrency, address, catalog, objectTitle, objectKey, sameIdentity, savedMatches};
+    return {yesterday, presets, range, describeRange, direction, artifactURL, mergeArtifacts, outputPage, preferredProfile, concurrency, address, catalog, objectTitle, objectKey, sameIdentity, savedMatches};
 })();
 
 // The regular extractor's profile-scoped discovery and cache, with exact object
@@ -346,15 +359,16 @@ function makeSweepPicker($, onChange) {
             if (version !== previewGeneration) return;
             if (!res.ok) throw new Error(data?.error || 'The local extractor returned HTTP ' + res.status + '.');
             const count = x => Number.isSafeInteger(x) && x >= 0;
+            const dates = SweepView.range(data?.end_date, 'custom', data?.start_date);
             if (!data || typeof data.resume_token !== 'string' || !data.resume_token ||
                 typeof data.legacy_confirmation_required !== 'boolean' ||
-                ![data.start_date,data.end_date].every(v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) ||
+                !dates ||
                 ![data.apps_total,data.directions_total,data.reusable_directions].every(count) ||
                 data.directions_total !== 2*data.apps_total || data.reusable_directions > data.directions_total)
                 throw new Error('The extractor did not return a valid resume preview.');
             const connection = profiles[profile] || {};
             const target = [profile, data.pce_url || connection.pce_url, (data.org_id || connection.org_id) && 'org ' + (data.org_id || connection.org_id)].filter(Boolean).join(' · ');
-            $('resumeScope').textContent = target + ' · ' + data.start_date + ' through ' + data.end_date + ' UTC' +
+            $('resumeScope').textContent = target + ' · ' + SweepView.describeRange(dates) +
                 (typeof data.include_detail === 'boolean' ? ' · ' + (data.include_detail ? 'Detailed traffic CSVs' : 'Dependency summaries') : '');
             $('resumeFilters').textContent = 'Excluded sources: ' + (data.exclude_src || 'none') + ' · Excluded destinations: ' + (data.exclude_dst || 'none');
             if (inPlace) {
@@ -383,15 +397,20 @@ function makeSweepPicker($, onChange) {
             if (version === previewGeneration) { previewRequest = null; updateControls(); }
         }
     }
+    function selectedRange() {
+        return SweepView.range($('endDate').value, $('sweepLength').value, $('startDate').value);
+    }
     function updateControls() {
         const active = !!state?.running || ['discovering','running','waiting_for_pce','cancelling'].includes(state?.status);
         const resume = resuming(), inPlace = resume && $('resumeInPlace').checked;
+        const dates = resume ? null : selectedRange();
         const limit = SweepView.concurrency($('concurrency').value);
         $('concurrencyWarning').hidden = limit <= 3;
         $('startBtn').disabled = pending || !reachable || active || !$('profile').value ||
             !limit || (resume ? !reviewed() :
-                !$('savePath').value.trim() || !SweepView.range($('endDate').value) || picker.blocked());
-        $('startBtn').textContent = inPlace ? 'Resume in the same folder' : resume ? 'Resume sweep' : 'Start 30-day sweep';
+                !$('savePath').value.trim() || !dates || picker.blocked());
+        $('startBtn').textContent = inPlace ? 'Resume in the same folder' : resume ? 'Resume sweep' :
+            dates ? 'Start ' + dates.days + '-day sweep' : 'Start sweep';
         $('runFields').disabled = active || pending;
         $('resumeFields').hidden = !resume;
         $('resumeFields').disabled = !resume || active || pending;
@@ -408,8 +427,16 @@ function makeSweepPicker($, onChange) {
         for (const button of skipButtons) button.disabled = pending || !reachable || state?.status === 'cancelling';
     }
     function updateRange() {
-        const range = SweepView.range($('endDate').value);
-        $('dateRange').textContent = range ? 'Query range: ' + range.join(' through ') + ' (30 complete UTC dates, inclusive).' : 'Choose yesterday (UTC) or an earlier date.';
+        const custom = $('sweepLength').value === 'custom';
+        const dates = selectedRange();
+        $('startDate').max = $('endDate').max = SweepView.yesterday();
+        $('startDate').readOnly = !custom;
+        $('startDate').required = custom;
+        $('startDateLabel').textContent = custom ? 'Start date (UTC, inclusive)' : 'Start date (UTC, calculated)';
+        if (!custom) $('startDate').value = dates?.start || '';
+        $('dateRange').textContent = dates ? 'Query range: ' + SweepView.describeRange(dates) + '.' :
+            custom && $('endDate').value && $('startDate').value > $('endDate').value ?
+                'Start date must be on or before the end date.' : 'Choose valid dates through yesterday (UTC) or earlier.';
         updateControls();
     }
     function renderFiles() {
@@ -511,9 +538,17 @@ function makeSweepPicker($, onChange) {
         show('pceWaitNotice', pceWaitNotice(reply));
         $('runProgress').hidden = !hasRun;
         const limit = SweepView.concurrency(reply.concurrency);
+        const dates = SweepView.range(reply.end_date, 'custom', reply.start_date);
+        if (reply.running && !resuming() && dates && (dates.start !== $('startDate').value || dates.end !== $('endDate').value)) {
+            // A page reload should show the live sweep's dates, not the 30-day default.
+            $('sweepLength').value = SweepView.presets.includes(String(dates.days)) ? String(dates.days) : 'custom';
+            $('startDate').value = dates.start;
+            $('endDate').value = dates.end;
+            updateRange();
+        }
         if (reply.running && limit) $('concurrency').value = String(limit);
         if (reply.running && typeof reply.include_detail === 'boolean') $('detail').checked = reply.include_detail;
-        $('activity').textContent = hasRun ? [reply.profile_name, reply.start_date && reply.end_date ? reply.start_date + ' through ' + reply.end_date + ' UTC' : '',
+        $('activity').textContent = hasRun ? [reply.profile_name, dates ? SweepView.describeRange(dates) : '',
             reply.order === 'per_app' ? 'Both directions per application' : reply.order === 'sources_first' ? 'All sources before destinations' : '',
             limit ? 'Concurrency limit: ' + limit : ''].filter(Boolean).join(' · ') : '';
         $('runScope').textContent = hasRun ? ['Excluded sources: ' + (reply.exclude_src || 'none'), 'Excluded destinations: ' + (reply.exclude_dst || 'none'),
@@ -593,8 +628,9 @@ function makeSweepPicker($, onChange) {
     document.querySelectorAll('[data-theme-option]').forEach(button => button.addEventListener('click', () => applyTheme(button.dataset.themeOption)));
     const picker = makeSweepPicker($, updateControls);
     applyTheme(document.body.dataset.theme);
-    $('endDate').max = SweepView.yesterday();
-    $('endDate').value = $('endDate').max;
+    $('endDate').value = SweepView.yesterday();
+    $('sweepLength').addEventListener('change', updateRange);
+    $('startDate').addEventListener('input', updateRange);
     $('endDate').addEventListener('input', updateRange);
     $('savePath').addEventListener('input', updateControls);
     $('concurrency').addEventListener('change', updateControls);
@@ -642,7 +678,9 @@ function makeSweepPicker($, onChange) {
             forgetPreview();
             action('resume',body); return;
         }
-        action('start', {profile_name:$('profile').value, end_date:$('endDate').value, save_path:$('savePath').value.trim(), order:$('order').value,
+        const dates = selectedRange();
+        if (!dates) { updateRange(); return; }
+        action('start', {profile_name:$('profile').value, start_date:dates.start, end_date:dates.end, save_path:$('savePath').value.trim(), order:$('order').value,
             concurrency:SweepView.concurrency($('concurrency').value), include_detail:$('detail').checked, keep_directional_detail:$('detail').checked && $('keepDirectionalDetail').checked,
             ...picker.payload()});
     });
@@ -656,6 +694,7 @@ function makeSweepPicker($, onChange) {
     document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(0); });
     window.addEventListener('focus', () => schedule(0));
     window.addEventListener('pageshow', event => {
+        updateRange();
         if (event.persisted) loadProfiles();
         schedule(0);
     });

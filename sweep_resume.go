@@ -80,8 +80,10 @@ func resumeRequest(src *sweepResumeInput, cfg Config, concurrency int) (appSweep
 	if !src.DetailKnown {
 		return req, errors.New("the older sweep has no finalized output identifying its detail mode; start a fresh sweep")
 	}
-	if src.Start.IsZero() || !src.Start.Equal(src.Start.UTC().Truncate(24*time.Hour)) || !src.End.Equal(src.Start.Add(sweepMaxWindow)) || src.End.After(time.Now().UTC().Truncate(24*time.Hour)) {
-		return req, errors.New("not a completed 30-day UTC sweep range")
+	// openSweepResumeRoot has already checked both UTC boundaries. Always
+	// use the saved range, never a rolling preset relative to the resume date.
+	if src.End.After(time.Now().UTC().Truncate(24 * time.Hour)) {
+		return req, errors.New("the saved sweep includes an incomplete or future UTC day")
 	}
 	scope := src.Scope
 	if scope == nil {

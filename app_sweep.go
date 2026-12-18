@@ -26,6 +26,7 @@ type appSweepRequest struct {
 	resumeParent          *os.Root              // owned by the worker after a successful launch
 	SkipAppHrefs          []string              `json:"-"` // validated by the resume endpoint, never part of the filter
 	Profile               string                `json:"profile_name"`
+	StartDate             string                `json:"start_date,omitempty"`
 	EndDate               string                `json:"end_date"`
 	Folder                string                `json:"save_path"`
 	Detail                bool                  `json:"include_detail"`
@@ -112,17 +113,34 @@ type appSweepManager struct {
 	allowed      map[string]bool
 }
 
-func sweepDates(raw string, now time.Time) (time.Time, time.Time, error) {
+// Both dates in the form are inclusive. The query engine, checkpoints and
+// coverage files instead use [start, end) so adjacent windows never overlap.
+func sweepDates(first, last string, now time.Time) (time.Time, time.Time, error) {
 	today := now.UTC().Truncate(24 * time.Hour)
 	end := today
-	if raw = strings.TrimSpace(raw); raw != "" {
-		last, err := time.Parse(time.DateOnly, raw)
-		if err != nil || !last.Before(today) || last.Year() < 2 {
+	first, last = strings.TrimSpace(first), strings.TrimSpace(last)
+	if last != "" {
+		date, err := time.Parse(time.DateOnly, last)
+		if err != nil || !date.Before(today) || date.Year() < 2 {
 			return time.Time{}, time.Time{}, errors.New("end date must be a completed UTC day (YYYY-MM-DD), yesterday or earlier")
 		}
-		end = last.AddDate(0, 0, 1)
+		end = date.AddDate(0, 0, 1)
+	} else if first != "" {
+		return time.Time{}, time.Time{}, errors.New("choose an end date for the selected sweep range")
 	}
-	return end.AddDate(0, 0, -30), end, nil
+	// RC14 and earlier clients send only the last date, or neither date.
+	start := end.AddDate(0, 0, -30)
+	if first != "" {
+		var err error
+		start, err = time.Parse(time.DateOnly, first)
+		if err != nil || !start.Before(end) {
+			return time.Time{}, time.Time{}, errors.New("start date must be a valid UTC date (YYYY-MM-DD) on or before the end date")
+		}
+	}
+	if start.Year() < 2 {
+		return time.Time{}, time.Time{}, errors.New("sweep start date must be 0002-01-01 or later")
+	}
+	return start, end, nil
 }
 
 func (m *appSweepManager) register(mux *http.ServeMux) {
@@ -240,7 +258,7 @@ func (m *appSweepManager) start(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	start, end, err := sweepDates(req.EndDate, time.Now())
+	start, end, err := sweepDates(req.StartDate, req.EndDate, time.Now())
 	if err != nil {
 		writeJSONError(w, 400, err.Error())
 		return
@@ -783,11 +801,13 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 				}
 				if len(windows) == 0 {
 					s.ReusedDirections++
-					if excluded {
-						s.ExcludedDirections++
-					}
 				}
 			})
+		}
+		// A resumed direction may span several 30-day windows but is
+		// excluded just once, regardless of how many gaps were restored.
+		if excluded {
+			m.update(func(s *appSweepStatus) { s.ExcludedDirections++ })
 		}
 		var visitErr error
 		for j, gap := range windows {
@@ -805,9 +825,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 					if window.RetainedRows > 0 {
 						s.Capped++
 						capped = true
-					} else if excluded {
-						s.ExcludedDirections++
-					} else {
+					} else if !excluded {
 						s.Complete++
 					}
 				})

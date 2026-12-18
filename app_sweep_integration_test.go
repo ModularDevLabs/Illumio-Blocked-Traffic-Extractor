@@ -258,12 +258,12 @@ func TestSweepHTTPAndProgressiveExports(t *testing.T) {
 
 func TestSweepUTCAndRequests(t *testing.T) {
 	now := time.Date(2026, 3, 1, 21, 0, 0, 0, time.FixedZone("UTC-6", -6*3600)) // March 2 UTC
-	s, e, err := sweepDates("", now)
+	s, e, err := sweepDates("", "", now)
 	if err != nil || s.Format(time.DateOnly) != "2026-01-31" || e.Format(time.DateOnly) != "2026-03-02" {
 		t.Fatal(s, e, err)
 	}
 	for _, d := range []string{"bad", "2026-03-02", "2026-03-04"} {
-		if _, _, e := sweepDates(d, now); e == nil {
+		if _, _, e := sweepDates("", d, now); e == nil {
 			t.Fatal(d)
 		}
 	}

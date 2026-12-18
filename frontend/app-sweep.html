@@ -63,6 +63,7 @@
         .muted { color: var(--muted); }
         .field { display: flex; flex-direction: column; gap: .35rem; font-size: .875rem; font-weight: 600; min-width: 0; }
         input:not([type="checkbox"]), select { width: 100%; padding: .6rem .75rem; color: var(--text); background: var(--field); border: 1px solid var(--field-border); border-radius: .55rem; font-weight: 400; }
+        input[type="date"][readonly] { color: var(--muted); background: var(--panel-soft); border-color: var(--border); }
         input[type="checkbox"] { accent-color: var(--accent); }
         body:not([data-theme="illumio-light"]) input, body:not([data-theme="illumio-light"]) select { color-scheme: dark; }
         button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -209,19 +210,39 @@
                     </section>
                     <p class="muted mt-2 text-sm">Resume keeps the original UTC dates, application list and exclusions. Keep all files from the original sweep together.</p>
                 </fieldset>
-                <fieldset id="freshFields" class="sweep-fields mt-4">
-                    <label class="field">End date (UTC, inclusive)
-                        <input id="endDate" type="date" aria-describedby="dateRange">
-                    </label>
-                    <label class="field">Output folder on this computer
-                        <input id="savePath" required type="text" placeholder="Existing absolute folder path" autocomplete="off" spellcheck="false">
-                    </label>
-                    <label class="field">Query order
-                        <select id="order">
-                            <option value="per_app" selected>Source and destination for each app</option>
-                            <option value="sources_first">All sources, then all destinations</option>
-                        </select>
-                    </label>
+                <fieldset id="freshFields" class="mt-4">
+                    <div class="sweep-fields">
+                        <label class="field">Sweep length
+                            <select id="sweepLength" aria-describedby="dateRange">
+                                <option value="1">1 day</option>
+                                <option value="3">3 days</option>
+                                <option value="7">7 days</option>
+                                <option value="14">14 days</option>
+                                <option value="30" selected>30 days</option>
+                                <option value="60">60 days</option>
+                                <option value="90">90 days</option>
+                                <option value="custom">Custom dates</option>
+                            </select>
+                        </label>
+                        <label class="field"><span id="startDateLabel">Start date (UTC, calculated)</span>
+                            <input id="startDate" type="date" min="0002-01-01" readonly aria-describedby="dateRange">
+                        </label>
+                        <label class="field">End date (UTC, inclusive)
+                            <input id="endDate" type="date" min="0002-01-01" required aria-describedby="dateRange">
+                        </label>
+                    </div>
+                    <p id="dateRange" class="muted mt-2 text-sm" role="status"></p>
+                    <div class="sweep-fields mt-4">
+                        <label class="field">Output folder on this computer
+                            <input id="savePath" required type="text" placeholder="Existing absolute folder path" autocomplete="off" spellcheck="false">
+                        </label>
+                        <label class="field">Query order
+                            <select id="order">
+                                <option value="per_app" selected>Source and destination for each app</option>
+                                <option value="sources_first">All sources, then all destinations</option>
+                            </select>
+                        </label>
+                    </div>
                 </fieldset>
                 <fieldset id="scopeFields" class="scope-picker mt-4" aria-label="Endpoint exclusions for this sweep">
                     <h3 class="font-semibold">Source and destination exclusions</h3>
@@ -258,12 +279,11 @@
                     <p id="selectionIssue" role="status" class="notice mt-2 text-sm" hidden></p>
                 </fieldset>
                 <div id="freshOptions">
-                <p id="dateRange" class="muted mt-2 text-sm"></p>
                 <label class="mt-3 block text-sm"><input type="checkbox" id="detail" checked aria-describedby="detailHelp"> Include detailed traffic rows in CSVs</label>
                 <p id="detailHelp" class="muted mt-2 text-sm">Each app gets one CSV to share. Leave this checked for individual PCE rows with IPs, ports, labels, policy decisions, flow counts and timestamps. Clear it for a smaller dependency summary.</p>
                 <label class="mt-3 block text-sm"><input type="checkbox" id="keepDirectionalDetail" aria-describedby="storageHelp"> Also keep separate inbound and outbound traffic CSVs</label>
                 <p id="storageHelp" class="muted mt-2 text-sm">Normally, each app’s directional files are removed after its report and any recovery CSV are safely saved. The recovery CSV keeps only alternate observations of internal traffic left out of the report to avoid double counting. Interrupted apps keep their originals. Active queries can each write a large <code>.pending-…</code> file; allow space for the combined output as well. Choose per-app order and fewer concurrent queries to reduce peak storage.</p>
-                <p class="muted mt-2 text-sm">Only queries above the PCE row limit are split. If a five-minute window is still capped, the available rows are kept and the output is marked <strong>partial</strong>. A failed window is missing coverage, not zero traffic.</p>
+                <p class="muted mt-2 text-sm">Each direction uses windows of up to 30 days. Queries above the PCE row limit are split down to five minutes as needed. If a five-minute window is still capped, the available rows are kept and the output is marked <strong>partial</strong>. A failed window is missing coverage, not zero traffic.</p>
                 </div>
                 <div class="controls mt-4"><button id="startBtn" class="action primary" type="submit" disabled>Start 30-day sweep</button></div>
             </form>

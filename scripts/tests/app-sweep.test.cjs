@@ -9,13 +9,28 @@ const html = readFileSync(path.join(__dirname, '../../frontend/app-sweep.html'),
 const helpers = vm.runInNewContext(code + '; SweepView', { URL });
 const plain = x => JSON.parse(JSON.stringify(x));
 
-test('30 complete dates use UTC across leap days and year boundaries; future/incomplete days are rejected', () => {
+test('sweep length choices count complete inclusive UTC dates across leap days and year boundaries', () => {
   const now = Date.parse('2024-03-01T00:01:00Z');
-  assert.deepEqual(plain(helpers.range('', now)), ['2024-01-31', '2024-02-29']);
-  assert.deepEqual(plain(helpers.range('2024-01-12', now)), ['2023-12-14', '2024-01-12']);
-  for (const invalid of ['2024-03-01', '2024-03-02', '2023-02-29', '2024-2-01', 'not-a-date']) {
-    assert.equal(helpers.range(invalid, now), null);
+  const choices=html.match(/<select id="sweepLength"[^>]*>([\s\S]*?)<\/select>/)[1];
+  assert.deepEqual(Array.from(choices.matchAll(/value="([^"]+)"/g),m=>m[1]),['1','3','7','14','30','60','90','custom']);
+  assert.match(choices,/value="30" selected/);
+  assert.equal(helpers.yesterday(now),'2024-02-29');
+  for (const [days,start] of [[1,'2024-02-29'],[3,'2024-02-27'],[7,'2024-02-23'],[14,'2024-02-16'],
+      [30,'2024-01-31'],[60,'2024-01-01'],[90,'2023-12-02']]) {
+    assert.deepEqual(plain(helpers.range('2024-02-29',String(days),'ignored',now)),{start,end:'2024-02-29',days});
   }
+  assert.deepEqual(plain(helpers.range('2024-02-29','custom','2023-11-01',now)),{start:'2023-11-01',end:'2024-02-29',days:121});
+  assert.equal(helpers.range('2024-02-29','custom','2024-02-29',now).days,1);
+});
+test('new sweeps reject incomplete, future, invalid and reversed ranges', () => {
+  const now = Date.parse('2024-03-01T00:01:00Z');
+  for (const invalid of ['', '0001-12-31', '2024-03-01', '2024-03-02', '2023-02-29', '2024-2-01', 'not-a-date']) {
+    assert.equal(helpers.range(invalid,'7','',now),null);
+    assert.equal(helpers.range('2024-02-29','custom',invalid,now),null);
+  }
+  assert.equal(helpers.range('2024-02-28','custom','2024-02-29',now),null);
+  assert.equal(helpers.range('0002-01-01','7','',now),null);
+  assert.equal(helpers.range('2024-01-01','2','',now),null);
 });
 test('outputs page appends only new files for the same run and replaces a changed run', () => {
   let outputs = Array.from({length:30}, (_,i) => ({name:i+'.csv', app:i%2?'Books':'Payments', direction:'source'}));
@@ -91,6 +106,7 @@ function fakeDOM() {
   const document = new Node('document');
   document.body = new Node('body'); document.body.dataset.theme='illumio-light';
   document.getElementById=id=>{if (!nodes.has(id)) nodes.set(id, new Node(id)); return nodes.get(id);};
+  document.getElementById('sweepLength').value='30';
   document.querySelectorAll=()=>[]; document.createElement=tag=>new Node(tag); document.createDocumentFragment=()=>new Node('fragment');
   return {document,get:document.getElementById,window:new Node('window')};
 }
@@ -117,7 +133,7 @@ test('offline comparison streams text without a profile, and cancelling does not
 
 test('PCE wait keeps the live run stoppable; browser disconnection is a different state', async () => {
   const {document,get,window} = fakeDOM();
-  let state = {status:'waiting_for_pce', running:true, run_id:'one', output_dir:'/fixture/run',
+  let state = {status:'waiting_for_pce', running:true, run_id:'one', output_dir:'/fixture/run',start_date:'2025-01-25',end_date:'2025-01-31',
     pce_wait_reason:'Billing outbound', pce_wait_since:'2026-01-01T10:30:00Z', pce_retry_at:'2026-01-01T10:31:00Z'};
   let poll;
   const fetch = async url => {
@@ -130,6 +146,8 @@ test('PCE wait keeps the live run stoppable; browser disconnection is a differen
     setTimeout(fn){if(fn.name==='poll') poll=fn;return 1;}}));
   await settle();
   assert.equal(get('statusLabel').textContent,'Waiting for PCE connection');
+  assert.equal(get('sweepLength').value,'7');
+  assert.match(get('activity').textContent,/2025-01-25 through 2025-01-31 UTC \(7 complete days/);
   assert.match(get('pceWaitNotice').textContent,/without copying saved data again/);
   assert.match(get('pceWaitNotice').textContent,/Billing outbound.*Next attempt:/);
   assert.equal(get('cancelBtn').disabled,false); assert.equal(get('startBtn').disabled,true);
@@ -242,7 +260,8 @@ test('resume previews are bound to the selected folder and profile; only reviewe
   assert.equal(get('startBtn').disabled,true);assert.equal(get('resumePreview').hidden,true);
   fire('previewResume','click');
   assert.equal(previews.at(-1).body.output_parent,'/alternate');
-  previews.at(-1).resolve(reply({...seed,output_parent:'/alternate'}));await settle();
+  previews.at(-1).resolve(reply({...seed,output_parent:'/alternate',start_date:'2026-02-02'}));await settle();
+  assert.match(get('resumeScope').textContent,/2026-02-02 through 2026-02-08 UTC \(7 complete days/);
   assert.match(get('resumeTarget').textContent,/new folder under: \/alternate/);
   get('confirmLegacy').checked=true;fire('confirmLegacy','change');
   assert.equal(get('concurrencyWarning').hidden,true);
@@ -250,6 +269,8 @@ test('resume previews are bound to the selected folder and profile; only reviewe
   assert.equal(get('concurrencyWarning').hidden,false);
   // Today's date and unresolved fresh sweep selections cannot change resumed scope.
   get('savePath').value='';get('endDate').value='invalid';get('order').value='sources_first';get('detail').checked=false;
+  get('sweepLength').value='custom';fire('sweepLength','change');
+  assert.equal(get('startBtn').disabled,false);
   fire('runForm','submit');await settle();
   assert.deepEqual(starts,[{profile_name:'A',resume_from:'/new',output_parent:'/alternate',resume_token:'reviewed',confirm_legacy:true,concurrency:10}]);
   assert.equal(get('confirmLegacy').checked,false);assert.equal(get('resumePreview').hidden,true);assert.equal(get('startBtn').disabled,true);
@@ -496,7 +517,7 @@ test('controller handles concurrent active directions, progressive files, config
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});
   await settle();
   const payload=JSON.parse(calls.find(x=>x.url.endsWith('/start')).opts.body);
-  assert.deepEqual(payload,{profile_name:'fixture',end_date:helpers.yesterday(),save_path:'/fixture/output',order:'per_app',concurrency:3,include_detail:true,
+  assert.deepEqual(payload,{profile_name:'fixture',start_date:helpers.range(helpers.yesterday(),'30').start,end_date:helpers.yesterday(),save_path:'/fixture/output',order:'per_app',concurrency:3,include_detail:true,
     keep_directional_detail:false,exclude_src:'',exclude_dst:'',exclude_src_objects:[scanner,ad],exclude_dst_objects:[],catalog_id:'fixture-profile-key'});
   assert.equal(get('startBtn').disabled,true);
   assert.equal(get('runFields').disabled,true);
@@ -527,17 +548,32 @@ test('controller handles concurrent active directions, progressive files, config
   assert.equal(get('statusLabel').textContent,'Sweep stopped');
   assert.equal(get('activeQueryStatus').hidden,true);
   assert.equal(get('outputList').children[0].children.length,1);
+  const change=(id,value,type='input')=>{get(id).value=value;get(id).dispatchEvent({type});};
+  change('endDate','2024-03-02');change('sweepLength','7','change');
+  assert.equal(get('startDate').readOnly,true);assert.equal(get('startDate').value,'2024-02-25');
+  assert.match(get('dateRange').textContent,/2024-02-25 through 2024-03-02 UTC \(7 complete days, inclusive\)/);
+  assert.equal(get('startBtn').textContent,'Start 7-day sweep');
   get('order').value='sources_first';get('keepDirectionalDetail').checked=true;get('concurrency').value='10';
   get('concurrency').dispatchEvent({type:'change'});assert.equal(get('concurrencyWarning').hidden,false);
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});await settle();
   const original=JSON.parse(calls.filter(x=>x.url.endsWith('/start')).at(-1).opts.body);
   assert.equal(original.keep_directional_detail,true);assert.equal(original.include_detail,true);assert.equal(original.order,'sources_first');
   assert.equal(original.concurrency,10);
+  assert.equal(original.start_date,'2024-02-25');assert.equal(original.end_date,'2024-03-02');
   get('cancelBtn').dispatchEvent({type:'click'});await settle();
+  change('sweepLength','custom','change');
+  assert.equal(get('startDate').readOnly,false);assert.equal(get('startDate').value,'2024-02-25');
+  change('startDate','2024-03-03');
+  assert.match(get('dateRange').textContent,/on or before/);assert.equal(get('startBtn').disabled,true);
+  change('startDate','');assert.equal(get('startBtn').disabled,true);
+  change('startDate','2024-02-29');change('endDate','');assert.equal(get('startBtn').disabled,true);
+  change('endDate','2024-03-04');assert.equal(get('startBtn').disabled,false);
+  assert.equal(get('startBtn').textContent,'Start 5-day sweep');
   get('concurrency').value='2';get('concurrency').dispatchEvent({type:'change'});assert.equal(get('concurrencyWarning').hidden,true);
   get('detail').checked=false;get('detail').dispatchEvent({type:'change'});
   assert.equal(get('keepDirectionalDetail').disabled,true);
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});await settle();
   const perApp=JSON.parse(calls.filter(x=>x.url.endsWith('/start')).at(-1).opts.body);
+  assert.equal(perApp.start_date,'2024-02-29');assert.equal(perApp.end_date,'2024-03-04');
   assert.equal(perApp.keep_directional_detail,false);assert.equal(perApp.include_detail,false);assert.equal(perApp.concurrency,2);
 });

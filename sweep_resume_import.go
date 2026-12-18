@@ -97,8 +97,13 @@ func openSweepResumeRoot(root *os.Root) (*sweepResumeInput, error) {
 		return nil, err
 	}
 	r.ManifestHash = hex.EncodeToString(hash.Sum(nil))
-	if !r.Start.Equal(r.Start.UTC().Truncate(24*time.Hour)) || !r.End.Equal(r.Start.Add(sweepMaxWindow)) {
-		return nil, errors.New("expected the original 30 complete UTC dates in sweep-coverage.json")
+	r.Start, r.End = r.Start.UTC(), r.End.UTC()
+	if r.Start.Year() < 2 || !r.End.After(r.Start) || !r.Start.Equal(r.Start.Truncate(24*time.Hour)) || !r.End.Equal(r.End.Truncate(24*time.Hour)) {
+		return nil, errors.New("expected a nonempty range of complete UTC days in sweep-coverage.json")
+	}
+	// Legacy runs without a saved PCE identity could only span 30 days.
+	if r.Resume == nil && !r.End.Equal(r.Start.AddDate(0, 0, 30)) {
+		return nil, errors.New("expected the original 30 complete UTC days in the legacy sweep-coverage.json")
 	}
 	if err := r.normalizeFailedSweepHandoffs(); err != nil {
 		return nil, err
