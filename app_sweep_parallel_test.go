@@ -147,7 +147,7 @@ func TestSweepConcurrentTrafficExports(t *testing.T) {
 				return string(raw)
 			}
 			if tc.slots == 1 {
-				for _, invalid := range []int{-1, 0, 4} {
+				for _, invalid := range []int{-1, 0, 11} {
 					if w := callSweepAPI(mux, "POST", "/api/app-sweep/start", request(invalid)); w.Code != 400 {
 						t.Fatalf("concurrency=%d: expected 400, got %d", invalid, w.Code)
 					}
@@ -167,6 +167,7 @@ func TestSweepConcurrentTrafficExports(t *testing.T) {
 			}
 			var status struct {
 				Concurrency int                               `json:"concurrency"`
+				Performance *sweepMetrics                     `json:"performance"`
 				Active      []struct{ App, Direction string } `json:"active_queries"`
 			}
 			reply := callSweepAPI(mux, "GET", "/api/app-sweep/status", "")
@@ -181,6 +182,9 @@ func TestSweepConcurrentTrafficExports(t *testing.T) {
 			slices.Sort(displayed)
 			if status.Concurrency != tc.slots || !slices.Equal(displayed, first) {
 				t.Fatalf("configured %d active %v, status: %+v", tc.slots, first, status)
+			}
+			if p := status.Performance; p == nil || p.EffectiveConcurrency != tc.slots || p.ActiveQueries != tc.slots || p.TotalRequests < int64(tc.slots+1) {
+				t.Fatalf("expected %d active jobs plus discovery requests, got %+v", tc.slots, p)
 			}
 			close(releaseAlpha)
 			// For sources-first, the barrier holds Alpha's destination until

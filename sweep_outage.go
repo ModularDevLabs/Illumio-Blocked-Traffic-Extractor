@@ -13,12 +13,13 @@ import (
 // holds its exact operation and becomes the only recovery probe. Work already
 // admitted before the outage can finish; its success cannot reopen the gate.
 type sweepOutage struct {
-	mu           sync.Mutex
-	initial, max time.Duration
-	notify       func(sweepOutageStatus)
-	wait         chan struct{} // open during an outage; closed when work can proceed
-	state        sweepOutageStatus
-	fatal        error // non-recoverable authentication/authorization failure
+	mu                 sync.Mutex
+	initial, max       time.Duration
+	notify             func(sweepOutageStatus)
+	wait               chan struct{} // open during an outage; closed when work can proceed
+	state              sweepOutageStatus
+	fatal              error // non-recoverable authentication/authorization failure
+	clientTimesQueries bool  // start the query deadline after adaptive slot admission
 }
 
 type sweepOutageStatus struct {
@@ -104,8 +105,12 @@ func (g *sweepOutage) deny(err error) {
 func duringSweepPCE[T any](ctx context.Context, g *sweepOutage, stage string, timeout time.Duration, call func(context.Context) (T, error)) (T, error) {
 	var zero T
 	request := func() (T, error) {
-		work, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
+		work := ctx
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			work, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
 		if g != nil {
 			work = illumio.WithPCEConnectivityReporting(work)
 		}
@@ -171,7 +176,11 @@ func duringSweepPCE[T any](ctx context.Context, g *sweepOutage, stage string, ti
 }
 
 func (g *sweepOutage) fetch(ctx context.Context, stage string, q illumio.AsyncQueryRequest, fetch trafficChunkFetcher, logFn func(string)) ([]illumio.TrafficFlow, error) {
-	return duringSweepPCE(ctx, g, stage+" ("+q.StartDate+" to "+q.EndDate+")", maxChunkQueryTime, func(work context.Context) ([]illumio.TrafficFlow, error) {
+	timeout := maxChunkQueryTime
+	if g != nil && g.clientTimesQueries {
+		timeout = 0
+	}
+	return duringSweepPCE(ctx, g, stage+" ("+q.StartDate+" to "+q.EndDate+")", timeout, func(work context.Context) ([]illumio.TrafficFlow, error) {
 		return fetch(work, q, logFn)
 	})
 }

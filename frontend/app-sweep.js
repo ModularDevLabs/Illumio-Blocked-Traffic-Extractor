@@ -39,7 +39,7 @@ const SweepView = (() => {
         if (extractorProfile && names.includes(extractorProfile)) return extractorProfile;
         return names.length === 1 ? names[0] : '';
     }
-    const concurrency = n => [1, 2, 3].includes(Number(n)) ? Number(n) : null;
+    const concurrency = value => /^(?:[1-9]|10)$/.test(value) ? Number(value) : null;
     const kinds = new Map([['label','Label'], ['label_group','Label group'], ['ip_list','IP list']]);
     const objectKey = item => JSON.stringify([item.kind, item.href]);
     const objectTitle = item => (item.kind === 'label' ? 'Label (' + item.dimension + ')' : kinds.get(item.kind)) + ': ' + item.name;
@@ -386,8 +386,10 @@ function makeSweepPicker($, onChange) {
     function updateControls() {
         const active = !!state?.running || ['discovering','running','waiting_for_pce','cancelling'].includes(state?.status);
         const resume = resuming(), inPlace = resume && $('resumeInPlace').checked;
+        const limit = SweepView.concurrency($('concurrency').value);
+        $('concurrencyWarning').hidden = limit <= 3;
         $('startBtn').disabled = pending || !reachable || active || !$('profile').value ||
-            !SweepView.concurrency($('concurrency').value) || (resume ? !reviewed() :
+            !limit || (resume ? !reviewed() :
                 !$('savePath').value.trim() || !SweepView.range($('endDate').value) || picker.blocked());
         $('startBtn').textContent = inPlace ? 'Resume in the same folder' : resume ? 'Resume sweep' : 'Start 30-day sweep';
         $('runFields').disabled = active || pending;
@@ -440,6 +442,30 @@ function makeSweepPicker($, onChange) {
         $('prevPage').disabled = page === 0;
         $('nextPage').disabled = page + 1 >= rows.pages;
     }
+    function renderPCEActivity(reply, limit) {
+        const stats = reply.performance;
+        $('pceActivity').hidden = !stats || reply.status === 'idle';
+        if ($('pceActivity').hidden) return;
+        $('pceActivityTitle').textContent = reply.running ? 'PCE activity · this run only' : 'PCE activity · end of run';
+        const count = n => (n ?? 0).toLocaleString();
+        $('activePCEQueries').textContent = count(stats.active_queries);
+        $('queryTarget').textContent = 'Target: ' + (stats.effective_concurrency ?? limit) + (limit ? ' · Max: ' + limit : '');
+        $('recentRequests').textContent = count(stats.requests_last_minute);
+        $('totalRequests').textContent = count(stats.total_requests) + ' total requests';
+        $('rateLimits').textContent = count(stats.rate_limit_events);
+        $('downloadRate').textContent = (stats.download_mib_per_second ?? 0).toLocaleString(undefined, {maximumFractionDigits:2}) + ' MiB/s';
+        $('queryTime').textContent = stats.completed_queries ? (stats.average_query_seconds ?? 0).toLocaleString(undefined, {maximumFractionDigits:1}) + ' s' : '—';
+        $('queryCount').textContent = count(stats.completed_queries) + ' completed';
+
+        const notices = [];
+        if (reply.running && reply.status !== 'cancelling') {
+            if (stats.cooldown_seconds > 0) notices.push('PCE retry delay: ' + Math.ceil(stats.cooldown_seconds) + 's remaining.');
+            if (stats.rate_limit_events && stats.effective_concurrency < limit) {
+                notices.push('Concurrency reduced after HTTP 429. Running queries can finish. Successful queries raise the target by one at most every 60s after the retry delay ends.');
+            }
+        }
+        show('adaptiveNotice', notices.join(' '));
+    }
     function renderActiveQueries(reply, limit) {
         const queries = !reply.running ? [] : Array.isArray(reply.active_queries) ? reply.active_queries :
             reply.current_app ? [{app:reply.current_app, direction:reply.current_direction}] : [];
@@ -470,7 +496,7 @@ function makeSweepPicker($, onChange) {
             }
         }
         $('activeQueryStatus').hidden = !reply.running;
-        $('activeQueryCount').textContent = reply.running ? (reply.status === 'waiting_for_pce' ? 'Assigned directions: ' : 'Active directions: ') + queries.length + (limit ? ' of ' + limit + ' slots' : '') : '';
+        $('activeQueryCount').textContent = reply.running ? 'Assigned directions: ' + queries.length + (limit ? ' of ' + limit + ' slots' : '') : '';
     }
     function accept(reply, cursor) {
         const previousRun = state?.run_id;
@@ -501,6 +527,7 @@ function makeSweepPicker($, onChange) {
         show('skipProgress',reply.skipped_apps ? 'Apps selected to skip this run: ' + reply.skipped_apps.toLocaleString() +
             '. Verified windows are kept. Skipped intervals are missing, not zero traffic.' +
             (reply.skip_warnings?.length ? ' ' + reply.skip_warnings.join(' ') : '') : '');
+        renderPCEActivity(reply, limit);
         renderActiveQueries(reply, limit);
         const progress = $('appProgress');
         progress.max = Math.max(1, total * 2);
@@ -527,7 +554,7 @@ function makeSweepPicker($, onChange) {
         } catch (_) {
             if (version === epoch) {
                 reachable = false; updateControls();
-                $('activeQueryStatus').hidden = true;
+                $('activeQueryStatus').hidden = $('pceActivity').hidden = true;
                 show('pceWaitNotice', '');
                 $('statusLabel').textContent = 'Checking sweep status…';
                 show('connectionNotice', 'Cannot reach the local extractor. The sweep may still be running. Reconnecting…');
@@ -547,7 +574,7 @@ function makeSweepPicker($, onChange) {
         } catch (err) {
             if (err.name === 'AbortError' || err instanceof TypeError) {
                 reachable = false;
-                $('activeQueryStatus').hidden = true;
+                $('activeQueryStatus').hidden = $('pceActivity').hidden = true;
                 show(notice, 'The request could not be confirmed. Checking the current run before you try again…');
             } else show(notice, err.message);
         } finally {

@@ -39,7 +39,7 @@ type appSweepRequest struct {
 	KeepDirectionalDetail bool                  `json:"keep_directional_detail"`
 }
 
-const maxSweepConcurrency = 3
+const maxSweepConcurrency = 10
 
 type sweepActiveQuery struct {
 	App           string `json:"app"`
@@ -74,6 +74,7 @@ type appSweepStatus struct {
 	DirectionsDone        int                `json:"directions_done"`
 	Order                 string             `json:"order"`
 	Concurrency           int                `json:"concurrency"`
+	Performance           *sweepMetrics      `json:"performance,omitempty"`
 	Detail                bool               `json:"include_detail"`
 	ExcludeSrc            string             `json:"exclude_src"`
 	ExcludeDst            string             `json:"exclude_dst"`
@@ -102,6 +103,7 @@ type appSweepManager struct {
 	mu           sync.Mutex
 	inspecting   bool
 	status       appSweepStatus
+	performance  *sweepPerformance
 	cancel       context.CancelFunc
 	skips        map[string]bool
 	queries      map[string]context.CancelCauseFunc
@@ -186,6 +188,9 @@ func (m *appSweepManager) snapshot(id string, offset int) appSweepStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.status
+	if m.performance != nil {
+		s.Performance = m.performance.snapshot()
+	}
 	if s.Status == "" {
 		s.Status = "idle"
 	}
@@ -292,11 +297,13 @@ func (m *appSweepManager) launch(w http.ResponseWriter, req appSweepRequest, cfg
 	m.status.SkippedApps = len(m.skips)
 	m.status.Order = req.Order
 	m.status.Concurrency = req.Concurrency
+	m.performance = newSweepPerformance(req.Concurrency)
 	m.status.Detail = req.Detail
 	m.status.ExcludeSrc = describeSweepExclusions(req.ExcludeSrc, req.ExcludeSrcObjects)
 	m.status.ExcludeDst = describeSweepExclusions(req.ExcludeDst, req.ExcludeDstObjects)
 	m.status.KeepDirectionalDetail = req.KeepDirectionalDetail
 	result := m.status
+	result.Performance = m.performance.snapshot()
 	m.mu.Unlock()
 	state.Mu.Unlock()
 	go func() {
@@ -308,6 +315,9 @@ func (m *appSweepManager) launch(w http.ResponseWriter, req appSweepRequest, cfg
 		state.Mu.Lock()
 		m.mu.Lock()
 		m.status.Running = false
+		m.status.Performance = m.performance.snapshot()
+		m.status.Performance.CooldownSeconds = 0
+		m.performance = nil
 		m.status.Status = status
 		m.status.Message = msg
 		m.status.App = ""
@@ -492,7 +502,10 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		defer req.resumeParent.Close()
 	}
 	client := illumio.NewClient(cfg.PCEURL, cfg.OrgID, cfg.APIKey, cfg.APISecret)
+	client.SweepObserver = m.performance
+	client.SweepQueryTimeout = maxChunkQueryTime
 	gate := newSweepOutage(5*time.Second, time.Minute, m.reportOutage)
+	gate.clientTimesQueries = true
 	var dims []string
 	var allLabels []illumio.Label
 	apps, err := discoverSweepApps(ctx, func(c context.Context) ([]illumio.Label, error) {

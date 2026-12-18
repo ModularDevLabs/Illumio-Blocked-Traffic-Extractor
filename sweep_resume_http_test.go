@@ -154,6 +154,11 @@ func TestResumeHTTPAfterProcessKilled(t *testing.T) {
 		t.Fatal("accepted mismatched profile", got.Code)
 	}
 	in["profile_name"] = "fixture"
+	in["concurrency"] = 11
+	if got := post("/preview", in); got.Code != 400 {
+		t.Fatal("accepted invalid concurrency", got.Code)
+	}
+	in["concurrency"] = 10
 	resp := post("/preview", in)
 	var preview struct {
 		Token   string `json:"resume_token"`
@@ -196,6 +201,9 @@ func TestResumeHTTPAfterProcessKilled(t *testing.T) {
 		t.Fatal("resume timed out")
 	}
 	s := m.snapshot("", 0)
+	if s.Concurrency != 10 || s.Performance == nil || s.Performance.EffectiveConcurrency != 10 || s.Performance.CompletedQueries != 2 || s.Performance.ActiveQueries != 0 {
+		t.Fatalf("unexpected resumed sweep performance: %+v", s.Performance)
+	}
 	if s.Status != "complete" || s.ReusedWindows != 1 || s.AppsDone != 1 || s.AppsTotal != 1 || s.OutputDir == from || filepath.Dir(s.OutputDir) != resolvedAlternate {
 		t.Fatalf("%+v", s)
 	}

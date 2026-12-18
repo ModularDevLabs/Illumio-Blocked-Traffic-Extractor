@@ -67,16 +67,30 @@ func responseSnippet(data []byte) string {
 	return string(data[:maxSnippet]) + "...[truncated]"
 }
 
+// SweepObserver is optional and must be safe for concurrent use. Each successful
+// AcquireQuery reserves one job slot through cleanup, including all status and
+// download retries. A failed submission releases its slot before another attempt.
+type SweepObserver interface {
+	RequestStarted()
+	RateLimited(delay time.Duration)
+	Downloaded(n int)                     // Decoded HTTP body bytes, including incomplete attempts.
+	QueryCompleted(elapsed time.Duration) // Submission through completed status.
+	AcquireQuery(ctx context.Context) error
+	ReleaseQuery(success bool) // Includes capped jobs handled by subdivision.
+}
+
 type Client struct {
-	PCEURL        string
-	OrgID         string
-	APIKey        string
-	APISecret     string
-	HTTP          *http.Client
-	Mu            sync.Mutex
-	CooldownUntil time.Time
-	RateLimit     chan bool
-	trafficStats  trafficQueryCounters
+	PCEURL            string
+	OrgID             string
+	APIKey            string
+	APISecret         string
+	HTTP              *http.Client
+	Mu                sync.Mutex
+	CooldownUntil     time.Time
+	RateLimit         chan bool
+	SweepObserver     SweepObserver // Set before the first request, never during use.
+	SweepQueryTimeout time.Duration // Optional per-job timeout after observer admission.
+	trafficStats      trafficQueryCounters
 }
 
 func NewClient(pceUrl, orgId, apiKey, apiSecret string) *Client {
@@ -154,17 +168,36 @@ func (c *Client) buildURL(path string) (string, error) {
 	return target.String(), nil
 }
 
-func (c *Client) openResponseWithClient(ctx context.Context, httpClient *http.Client, respectCooldown bool, method, path string, body interface{}, extraHeaders map[string]string) (*http.Response, error) {
-	for respectCooldown {
+func (c *Client) waitForCooldown(ctx context.Context) error {
+	for {
 		// Another worker may extend the shared cooldown while we are asleep.
 		c.Mu.Lock()
 		cooldownUntil := c.CooldownUntil
 		c.Mu.Unlock()
 		wait := time.Until(cooldownUntil)
 		if wait <= 0 {
-			break
+			return nil
 		}
 		if err := waitForTraffic(ctx, wait); err != nil {
+			return err
+		}
+	}
+}
+
+// Count actual transport attempts, including each same-origin redirect.
+type sweepTransport struct {
+	base     http.RoundTripper
+	observer SweepObserver
+}
+
+func (t sweepTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.observer.RequestStarted()
+	return t.base.RoundTrip(req)
+}
+
+func (c *Client) openResponseWithClient(ctx context.Context, httpClient *http.Client, respectCooldown bool, method, path string, body interface{}, extraHeaders map[string]string) (*http.Response, error) {
+	if respectCooldown {
+		if err := c.waitForCooldown(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -197,6 +230,14 @@ func (c *Client) openResponseWithClient(ctx context.Context, httpClient *http.Cl
 	// requestURL is derived from a server-side saved PCE profile and is checked
 	// against that exact origin. Async Location URLs and redirects are rejected
 	// unless they retain the same scheme and authority.
+	if c.SweepObserver != nil {
+		observed := *httpClient
+		if observed.Transport == nil {
+			observed.Transport = http.DefaultTransport
+		}
+		observed.Transport = sweepTransport{observed.Transport, c.SweepObserver}
+		httpClient = &observed
+	}
 	var watch *pceIOWatch
 	if idle := pceIdleTimeout(ctx); idle > 0 {
 		watch = startPCEWatch(ctx, idle)
@@ -217,7 +258,9 @@ func (c *Client) openResponseWithClient(ctx context.Context, httpClient *http.Cl
 	if err != nil {
 		return nil, transportFailure(ctx, err, false)
 	}
-	if respectCooldown {
+	// A cleanup DELETE never waits for cooldown, but a 429 from it must
+	// still slow subsequent sweep requests.
+	if respectCooldown || (c.SweepObserver != nil && resp.StatusCode == http.StatusTooManyRequests) {
 		c.observeRetryAfter(resp, time.Now())
 	}
 	return resp, nil
@@ -305,8 +348,25 @@ func retryAfterDelay(headers http.Header) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// Retry only the throttled GET, never restart an accepted collection job.
+// Its status polling already backs off separately.
+func (c *Client) getCollectionData(ctx context.Context, path string, extraHeaders map[string]string) ([]byte, int, http.Header, error) {
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		data, code, headers, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, extraHeaders)
+		if c.SweepObserver == nil || code != http.StatusTooManyRequests || attempt >= maxAttempts {
+			return data, code, headers, err
+		}
+		// Prevent a tight retry loop for Retry-After: 0. The next request
+		// waits out any remaining shared cooldown for longer hints.
+		if err := waitForTraffic(ctx, time.Second); err != nil {
+			return nil, 0, nil, err
+		}
+	}
+}
+
 func (c *Client) getCollection(ctx context.Context, path string, target interface{}) error {
-	data, code, headers, err := c.requestWithHeaders(ctx, "GET", path, nil, map[string]string{"Prefer": "respond-async"})
+	data, code, headers, err := c.getCollectionData(ctx, path, map[string]string{"Prefer": "respond-async"})
 	if err != nil && (code != http.StatusAccepted || IsPCEUnavailable(err)) {
 		return err
 	}
@@ -340,7 +400,7 @@ func (c *Client) getCollection(ctx context.Context, path string, target interfac
 					if job.Result.Href == "" {
 						return fmt.Errorf("async collection completed without result href")
 					}
-					resultData, resultCode, _, resultErr := c.requestWithHeaders(ctx, "GET", job.Result.Href, nil, nil)
+					resultData, resultCode, _, resultErr := c.getCollectionData(ctx, job.Result.Href, nil)
 					if resultErr != nil {
 						return resultErr
 					}
@@ -471,6 +531,7 @@ func parseTrafficFlowRow(row map[string]interface{}, rowIndex int, blockedOnly b
 type trafficDownloadTracker struct {
 	readErr         error // non-EOF error from the response body, not from JSON decoding
 	reader          io.Reader
+	observer        SweepObserver
 	logFn           func(string)
 	bytesRead       int64
 	rowsDecoded     int
@@ -499,6 +560,9 @@ func (t *trafficDownloadTracker) Read(buffer []byte) (int, error) {
 		err = &trafficBodyReadError{err}
 	}
 	t.bytesRead += int64(read)
+	if t.observer != nil && read > 0 {
+		t.observer.Downloaded(read)
+	}
 	if t.logFn != nil && (t.bytesRead-t.lastLoggedBytes >= trafficDownloadHeartbeatBytes || time.Since(t.lastLoggedAt) >= trafficDownloadHeartbeatPeriod) {
 		t.logFn(fmt.Sprintf("PCE query result download progress: %s.", formatTrafficDownloadCounts(t.bytesRead, t.rowsDecoded)))
 		t.lastLoggedBytes = t.bytesRead
@@ -609,6 +673,7 @@ func (c *Client) downloadTrafficFlows(ctx context.Context, path string, blockedO
 		return nil, resp.StatusCode, nil
 	}
 	tracker := newTrafficDownloadTracker(resp.Body, logFn)
+	tracker.observer = c.SweepObserver
 	flows, err := decodeTrafficFlowResponse(tracker, blockedOnly, availableHint...)
 	if err != nil && tracker.readErr != nil && reportConnectivity(ctx) {
 		if cause := transportFailure(ctx, tracker.readErr, true); IsPCEUnavailable(cause) {
@@ -694,6 +759,25 @@ func (c *Client) GetTrafficFlowsDatabaseMetrics(ctx context.Context) (TrafficFlo
 	return metrics, nil
 }
 
+// Waiting for admission or a known cooldown does not consume a job's timeout.
+// The HTTP layer checks again in case another worker extended the cooldown.
+func (c *Client) acquireSweepQuery(ctx context.Context) (context.Context, func(bool), error) {
+	if err := c.waitForCooldown(ctx); err != nil {
+		return nil, nil, err
+	}
+	if err := c.SweepObserver.AcquireQuery(ctx); err != nil {
+		return nil, nil, err
+	}
+	if c.SweepQueryTimeout <= 0 {
+		return ctx, c.SweepObserver.ReleaseQuery, nil
+	}
+	job, cancel := context.WithTimeout(ctx, c.SweepQueryTimeout)
+	return job, func(success bool) {
+		cancel()
+		c.SweepObserver.ReleaseQuery(success)
+	}, nil
+}
+
 func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, logFn func(string)) ([]TrafficFlow, error) {
 	if len(req.StartDate) < 10 {
 		return nil, fmt.Errorf("invalid query start date")
@@ -712,8 +796,29 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 
 	// 1. Create
 	var queryUUID string
+	var submittedAt time.Time
+	observer := c.SweepObserver
+	jobCtx := ctx
+	var release func(bool)
+	var successful bool
+	if observer != nil {
+		// The job DELETE registered after submission must run before release.
+		defer func() {
+			if release != nil {
+				release(successful)
+			}
+		}()
+	}
 	for attempt := 1; attempt <= maxCreateAttempts; attempt++ {
-		data, code, headers, err := c.requestWithHeaders(ctx, "POST", "traffic_flows/async_queries", req, nil)
+		if observer != nil {
+			var err error
+			jobCtx, release, err = c.acquireSweepQuery(ctx)
+			if err != nil {
+				return nil, err
+			}
+			submittedAt = time.Now()
+		}
+		data, code, headers, err := c.requestWithHeaders(jobCtx, "POST", "traffic_flows/async_queries", req, nil)
 		if IsPCEUnavailable(err) {
 			// The job may already exist if just the body of its acknowledgement
 			// broke. Reuse it when a trusted Location identifies it.
@@ -752,6 +857,10 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 			}
 			return nil, fmt.Errorf("create PCE query after %d attempts: HTTP %d", attempt, code)
 		}
+		if release != nil {
+			release(false)
+			release = nil
+		}
 		if logFn != nil {
 			logFn(fmt.Sprintf("PCE query creation attempt %d/%d failed; retrying...", attempt, maxCreateAttempts))
 		}
@@ -768,14 +877,18 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 	}
 
 	jobPath := "traffic_flows/async_queries/" + queryUUID
-	completedStatus, err := c.awaitTrafficJob(ctx, jobPath, logFn)
+	completedStatus, err := c.awaitTrafficJob(jobCtx, jobPath, logFn)
 	if err != nil {
 		return nil, err
+	}
+	if observer != nil {
+		observer.QueryCompleted(time.Since(submittedAt))
 	}
 	var truncated *TruncatedQueryError
 	if completedStatus.MatchesCount > req.MaxResults {
 		truncated = &TruncatedQueryError{Matches: completedStatus.MatchesCount, Available: completedStatus.FlowsCount, Limit: req.MaxResults}
 		if req.KeepTruncated == nil || !req.KeepTruncated(truncated.Matches, truncated.Available) {
+			successful = true
 			return nil, truncated
 		}
 		if logFn != nil {
@@ -785,7 +898,7 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 
 	// 3. Download
 	blockedOnly := len(req.PolicyDecisions) == 1 && strings.EqualFold(req.PolicyDecisions[0], "blocked")
-	flows, code, err := c.downloadExistingTrafficJob(ctx, jobPath+"/download", blockedOnly, logFn, completedStatus.FlowsCount)
+	flows, code, err := c.downloadExistingTrafficJob(jobCtx, jobPath+"/download", blockedOnly, logFn, completedStatus.FlowsCount)
 	if code == http.StatusUnauthorized || code == http.StatusForbidden {
 		return nil, fmt.Errorf("%w on result download (HTTP %d)", ErrTrafficAccessDenied, code)
 	}
@@ -798,6 +911,7 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 	if len(flows) == 0 && (completedStatus.MatchesCount > 0 || completedStatus.FlowsCount > 0) {
 		return nil, fmt.Errorf("empty PCE download despite completed job reporting matches=%d, available=%d", completedStatus.MatchesCount, completedStatus.FlowsCount)
 	}
+	successful = true
 	if truncated != nil {
 		truncated.Retained = true
 		return flows, truncated

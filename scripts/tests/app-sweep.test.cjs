@@ -60,13 +60,15 @@ test('profile selection never silently picks a different PCE from multiple optio
 
 test('sweep form defaults to three concurrent queries, per-app order and one detailed owner CSV', () => {
   const limit = html.match(/<select id="concurrency"[^>]*>([\s\S]*?)<\/select>/)[1];
-  assert.deepEqual(Array.from(limit.matchAll(/value="(\d)"/g), m => m[1]), ['1', '2', '3']);
+  const choices = Array.from({length:10}, (_,i) => i+1);
+  assert.deepEqual(Array.from(limit.matchAll(/value="(\d+)"/g), m => +m[1]), choices);
+  for (const choice of choices) assert.equal(helpers.concurrency(String(choice)), choice);
   assert.match(limit, /value="3" selected/);
   assert.match(html, /<input[^>]*id="detail"[^>]*\bchecked\b/);
   assert.match(html, /<option value="per_app" selected>/);
   const keep = html.match(/<input[^>]*id="keepDirectionalDetail"[^>]*>/)[0];
   assert.doesNotMatch(keep, /\bchecked\b/);
-  for (const invalid of ['', 0, '4', '2.5', 'not-a-number']) assert.equal(helpers.concurrency(invalid), null);
+  for (const invalid of ['', 0, '11', '2.5', 'not-a-number']) assert.equal(helpers.concurrency(invalid), null);
 });
 
 const scanner = {kind:'label_group',name:'LG-SCANNERS',href:'/orgs/1/sec_policy/active/label_groups/3'};
@@ -140,6 +142,57 @@ test('PCE wait keeps the live run stoppable; browser disconnection is a differen
   assert.equal(get('pceWaitNotice').hidden,true); assert.equal(get('cancelBtn').disabled,false);
 });
 
+test('performance distinguishes assigned work, active jobs, throttling and final values across polls',async()=>{
+  const {document,get,window}=fakeDOM();
+  const metrics={active_queries:4,effective_concurrency:3,requests_last_minute:41,total_requests:212,
+    rate_limit_events:2,cooldown_seconds:12,download_mib_per_second:7.25,completed_queries:17,average_query_seconds:9.4};
+  let state={status:'running',running:true,run_id:'one',order:'sources_first',concurrency:6,performance:metrics,
+    active_queries:Array.from({length:6},(_,i)=>({app:'A'+i,direction:'source',label_href:'/labels/'+i}))};
+  let poll;
+  const fetch=async url=>{
+    if(!state) throw Error('disconnected');
+    return {ok:true,status:200,json:async()=>url.startsWith('/api/app-sweep/status') ? state : {}};
+  };
+  vm.runInNewContext(code,{document,window,fetch,location:{origin:'http://localhost'},URL,URLSearchParams,AbortController,Option,
+    Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},sessionStorage:{getItem(){return '';}},clearTimeout(){},
+    setTimeout(fn){if(fn.name==='poll') poll=fn;return 1;}});
+  await settle();
+  assert.equal(get('pceActivity').hidden,false);
+  assert.equal(get('pceWaitNotice').hidden,true);
+  assert.equal(get('cancelBtn').disabled,false);
+  assert.equal(get('concurrency').value,'6');
+  assert.match(get('activeQueryCount').textContent,/Assigned directions: 6/);
+  assert.equal(get('activePCEQueries').textContent,'4');
+  assert.equal(get('queryTarget').textContent,'Target: 3 · Max: 6');
+  assert.equal(get('recentRequests').textContent,'41');
+  assert.equal(get('totalRequests').textContent,'212 total requests');
+  assert.equal(get('rateLimits').textContent,'2');
+  assert.equal(get('downloadRate').textContent,(7.25).toLocaleString()+' MiB/s');
+  assert.equal(get('queryTime').textContent,(9.4).toLocaleString()+' s');
+  assert.equal(get('queryCount').textContent,'17 completed');
+  assert.match(get('adaptiveNotice').textContent,/12s remaining.*HTTP 429/);
+  const skip=get('activeQueries').children[0].children[0];
+  metrics.cooldown_seconds=0;metrics.active_queries=2;metrics.effective_concurrency=4;await poll();
+  assert.equal(skip,get('activeQueries').children[0].children[0]);
+  assert.equal(skip.disabled,false);
+  assert.doesNotMatch(get('adaptiveNotice').textContent,/retry delay:/);
+  assert.match(get('adaptiveNotice').textContent,/HTTP 429/);
+  metrics.effective_concurrency=6;await poll();
+  assert.equal(get('adaptiveNotice').hidden,true);
+  const previous=state;state=null;await poll();assert.equal(get('pceActivity').hidden,true);
+  state={...previous,running:false,status:'complete',active_queries:[],performance:{...metrics,active_queries:0}};
+  await poll();
+  assert.equal(get('pceActivity').hidden,false);
+  assert.match(get('pceActivityTitle').textContent,/end of run/);
+  assert.equal(get('rateLimits').textContent,'2');
+  state={...previous,run_id:'two',order:'per_app',performance:{...metrics,completed_queries:0,rate_limit_events:0,cooldown_seconds:5}};
+  await poll();
+  assert.equal(get('queryTime').textContent,'—');
+  assert.equal(get('rateLimits').textContent,'0');
+  assert.doesNotMatch(get('adaptiveNotice').textContent,/429/);
+  state={status:'idle'};await poll();assert.equal(get('pceActivity').hidden,true);
+});
+
 test('picker validates addresses independently, never treats typed policy text as an address', () => {
   for (const value of ['192.0.2.1','192.0.2.1/0','2001:db8::','::1/128','::ffff:192.0.2.1/64']) assert.equal(helpers.address(value),true,value);
   for (const value of ['255.255.255.256','LG-SCANNERS','10.0.0.1/33','2001:db8::/129','2001::db8::1','fe80::1%eth0','127.01.0.1','127.1','::1]/host']) assert.equal(helpers.address(value),false,value);
@@ -192,11 +245,13 @@ test('resume previews are bound to the selected folder and profile; only reviewe
   previews.at(-1).resolve(reply({...seed,output_parent:'/alternate'}));await settle();
   assert.match(get('resumeTarget').textContent,/new folder under: \/alternate/);
   get('confirmLegacy').checked=true;fire('confirmLegacy','change');
-  get('concurrency').value='2';fire('concurrency','change');
+  assert.equal(get('concurrencyWarning').hidden,true);
+  get('concurrency').value='10';fire('concurrency','change');
+  assert.equal(get('concurrencyWarning').hidden,false);
   // Today's date and unresolved fresh sweep selections cannot change resumed scope.
   get('savePath').value='';get('endDate').value='invalid';get('order').value='sources_first';get('detail').checked=false;
   fire('runForm','submit');await settle();
-  assert.deepEqual(starts,[{profile_name:'A',resume_from:'/new',output_parent:'/alternate',resume_token:'reviewed',confirm_legacy:true,concurrency:2}]);
+  assert.deepEqual(starts,[{profile_name:'A',resume_from:'/new',output_parent:'/alternate',resume_token:'reviewed',confirm_legacy:true,concurrency:10}]);
   assert.equal(get('confirmLegacy').checked,false);assert.equal(get('resumePreview').hidden,true);assert.equal(get('startBtn').disabled,true);
 });
 
@@ -472,11 +527,14 @@ test('controller handles concurrent active directions, progressive files, config
   assert.equal(get('statusLabel').textContent,'Sweep stopped');
   assert.equal(get('activeQueryStatus').hidden,true);
   assert.equal(get('outputList').children[0].children.length,1);
-  get('order').value='sources_first';get('keepDirectionalDetail').checked=true;get('concurrency').value='2';
+  get('order').value='sources_first';get('keepDirectionalDetail').checked=true;get('concurrency').value='10';
+  get('concurrency').dispatchEvent({type:'change'});assert.equal(get('concurrencyWarning').hidden,false);
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});await settle();
   const original=JSON.parse(calls.filter(x=>x.url.endsWith('/start')).at(-1).opts.body);
   assert.equal(original.keep_directional_detail,true);assert.equal(original.include_detail,true);assert.equal(original.order,'sources_first');
+  assert.equal(original.concurrency,10);
   get('cancelBtn').dispatchEvent({type:'click'});await settle();
+  get('concurrency').value='2';get('concurrency').dispatchEvent({type:'change'});assert.equal(get('concurrencyWarning').hidden,true);
   get('detail').checked=false;get('detail').dispatchEvent({type:'change'});
   assert.equal(get('keepDirectionalDetail').disabled,true);
   get('runForm').dispatchEvent({type:'submit',preventDefault(){}});await settle();

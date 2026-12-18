@@ -66,6 +66,9 @@ func (c *Client) observeRetryAfter(resp *http.Response, now time.Time) {
 		c.CooldownUntil = until
 	}
 	c.Mu.Unlock()
+	if resp.StatusCode == http.StatusTooManyRequests && c.SweepObserver != nil {
+		c.SweepObserver.RateLimited(delay)
+	}
 }
 
 func waitForTraffic(ctx context.Context, delay time.Duration) error {

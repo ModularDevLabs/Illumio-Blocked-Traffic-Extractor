@@ -169,7 +169,7 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 			return
 		}
 		if input.Concurrency < 1 || input.Concurrency > maxSweepConcurrency || strings.TrimSpace(input.Profile) == "" {
-			writeJSONError(w, 400, "select a saved profile and 1 to 3 concurrent queries")
+			writeJSONError(w, 400, fmt.Sprintf("select a saved profile and 1 to %d concurrent queries", maxSweepConcurrency))
 			return
 		}
 		cfg, err := resolveConfigCredentials(Config{ProfileName: strings.TrimSpace(input.Profile), TrafficScope: trafficScopeAll})
