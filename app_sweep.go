@@ -608,6 +608,11 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 	a.cleanupDetail = !req.KeepDirectionalDetail && req.Detail
 	if !req.inPlace {
 		a.resume = newSweepResumeBinding(cfg, req, a.keys, filters)
+		if src != nil {
+			// A separate output must not point to files left in the original.
+			// Its omitted directions stay unstarted and can be queried later.
+			a.omissions = src.missing
+		}
 	}
 	a.checkpointWindows = true
 	if scope.Source != "" || scope.Destination != "" {
@@ -657,11 +662,32 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		}
 		return err
 	}
-	reused := make([]bool, len(apps))
+	handled := make([]bool, len(apps))
 	if src != nil {
 		for i, app := range apps {
 			if ctx.Err() != nil {
 				return "cancelled", "Stopped during resume preparation. Keep the original folder; no new traffic queries ran."
+			}
+			if omitted, ok := a.omissions[app.Href]; ok {
+				// The exact href and missing filenames were reviewed before
+				// launch. Keep all original references recoverable in place.
+				// Do not verify, stage, publish, or aggregate either direction.
+				handled[i] = true
+				note := fmt.Sprintf("Skipped %s (%s): missing %s. Its unverified results are not included in this run's totals. Original app files were left untouched.", app.Value, app.Href, strings.Join(omitted.Files, ", "))
+				log.Printf("[app sweep] %s", note)
+				m.update(func(s *appSweepStatus) {
+					s.SkipWarnings = append(s.SkipWarnings, note)
+					s.AppsDone++
+					s.DirectionsDone += 2
+					for _, rec := range src.Directions[2*i : 2*i+2] {
+						if rec.ExcludedByFilter {
+							s.ExcludedDirections++
+						} else {
+							s.Missing++
+						}
+					}
+				})
+				continue
 			}
 			m.update(func(s *appSweepStatus) {
 				s.Message = "Checking saved results for " + app.Value + " before querying missing traffic."
@@ -685,7 +711,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 			if !ok {
 				continue
 			}
-			reused[i] = true
+			handled[i] = true
 			for side := range 2 {
 				rec := a.records[2*i+side]
 				cov, err := src.coverage(ctx, 2*i+side)
@@ -720,7 +746,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 	}
 	prepared := make([]bool, len(apps))
 	runErr := runSweepPlan(ctx, len(apps), req.Concurrency, req.Order, func(ctx context.Context, i int, direction string) error {
-		if reused[i] {
+		if handled[i] {
 			return nil
 		}
 		app := apps[i]
@@ -912,7 +938,7 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 	var salvageErr error
 	if runErr != nil {
 		for i := range apps {
-			if req.inPlace && !prepared[i] {
+			if handled[i] || (req.inPlace && !prepared[i]) {
 				continue // no reports from untouched or unverified prior directions
 			}
 			err := publishApp(i, false)
@@ -965,6 +991,9 @@ func (m *appSweepManager) run(ctx context.Context, cfg Config, req appSweepReque
 		return result, runErr.Error()
 	}
 	if result == "partial" {
+		if len(a.omissions) != 0 {
+			return result, fmt.Sprintf("Sweep finished with incomplete coverage. Omitted %d skipped application(s) with missing files from the combined results. See the warnings and summary_omissions in sweep-coverage.json.", len(a.omissions))
+		}
 		return result, "Sweep finished with incomplete coverage. Review the coverage files before using totals."
 	}
 	return result, "Sweep finished. The combined dependency CSV counts each relationship from one direction only."

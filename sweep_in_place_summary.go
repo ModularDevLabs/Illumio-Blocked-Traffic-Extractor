@@ -20,6 +20,9 @@ func isSweepSummary(name string) bool {
 }
 
 func (a *sweepArtifacts) summaryTarget() (string, string) {
+	if len(a.omissions) > 0 {
+		return "partial", partialSweepSummary
+	}
 	for _, rec := range a.records {
 		if rec.Status != "complete" || rec.Ambiguous > 0 {
 			return "partial", partialSweepSummary

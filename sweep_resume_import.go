@@ -30,7 +30,8 @@ type sweepResumeInput struct {
 	DetailKnown  bool
 	Candidates   int // finalized directional datasets; exact coverage checked before reuse
 	ManifestHash string
-	reports      []sweepAppReportRecord // indexed identically to Apps in the old manifest
+	missing      map[string]sweepMissingApp // recomputed for each preview and resume, keyed by label href
+	reports      []sweepAppReportRecord     // indexed identically to Apps in the old manifest
 	shape        *sweepArtifacts
 	copyTarget   *sweepResumeCopyTap // only set in a private copy while validating one output
 }
@@ -157,6 +158,11 @@ func openSweepResumeRoot(root *os.Root) (*sweepResumeInput, error) {
 			file = rec.DetailInAppReport
 		}
 		h, e := readSweepCSVHeader(root, file)
+		if errors.Is(e, os.ErrNotExist) {
+			// A missing first detail/owner file must not block preview. Try
+			// another direction or use the original RC9+ schema binding below.
+			continue
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -200,6 +206,9 @@ func openSweepResumeRoot(root *os.Root) (*sweepResumeInput, error) {
 		r.Keys = slices.Clone(binding.Keys)
 		r.Detail, r.DetailKnown = binding.Detail, true
 		r.shape.keys, r.shape.detail = r.Keys, r.Detail
+	}
+	if r.Detail && len(r.Keys) == 0 {
+		return nil, errors.New("no saved traffic header or label schema is available; restore the original detail files before resuming")
 	}
 	ok = true
 	return r, nil

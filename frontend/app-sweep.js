@@ -295,7 +295,7 @@ function makeSweepPicker($, onChange) {
         $('skipOptions').hidden = true; $('skipOptions').open = false;
         $('skipSearch').value = ''; $('skipSelectedOnly').checked = false;
         $('skipChoices').replaceChildren();
-        show('previewStatus', ''); show('resumeWarnings', '');
+        show('previewStatus', ''); show('resumeWarnings', ''); show('missingFilesNotice', '');
     }
     function filterSkipChoices() {
         if (!preview) return;
@@ -309,39 +309,63 @@ function makeSweepPicker($, onChange) {
         $('skipCount').textContent = selected.toLocaleString() + ' selected';
         $('clearSkips').disabled = !selected;
         $('skipChoices').hidden = !matches;
-        $('skipMatches').textContent = matches ? matches.toLocaleString() + ' shown · Started apps first' : 'No matching applications.';
+        const order = preview.missing.length ? 'Apps with missing files first' : 'Started apps first';
+        $('skipMatches').textContent = matches ? matches.toLocaleString() + ' shown · ' + order : 'No matching applications.';
+    }
+    function updateSkipSelection() {
+        filterSkipChoices();
+        if (preview.missing.length) {
+            const count = preview.missing.length;
+            const unchecked = preview.missing.filter(app => !preview.skips.has(app.label_href)).length;
+            const intro = count === 1 ? '1 application has missing files.' : count.toLocaleString() + ' applications have missing files.';
+            show('missingFilesNotice', intro + (unchecked ?
+                ' Restore the files and preview again, or select each affected app to skip it (' + unchecked.toLocaleString() + ' left to select).' :
+                ' All affected apps are selected to skip.') +
+                ' Their existing files stay in the original folder. This run’s combined totals will omit their unverified results.');
+        }
+        updateControls();
     }
     function renderSkipChoices(candidates) {
-        if (!Array.isArray(candidates)) throw new Error('Invalid list of unfinished applications; preview again.');
+        if (!Array.isArray(candidates)) throw new Error('Invalid list of applications; preview again.');
         if (!candidates.length) return;
         const ids = new Set();
         for (const app of candidates) {
             if (!app || typeof app.label_href !== 'string' || !app.label_href.trim() || ids.has(app.label_href) ||
-                typeof app.app !== 'string' || !app.app.trim()) throw new Error('Invalid list of unfinished applications; preview again.');
+                typeof app.app !== 'string' || !app.app.trim() || (app.missing_files != null &&
+                (!Array.isArray(app.missing_files) || app.missing_files.some(file => typeof file !== 'string' || !file.trim()))))
+                throw new Error('Invalid list of applications or missing files; preview again.');
             ids.add(app.label_href);
         }
         const current = preview;
-        candidates.sort((a,b) => Number(!!b.started) - Number(!!a.started) || a.app.localeCompare(b.app));
+        candidates.sort((a,b) => Number(!!b.missing_files?.length) - Number(!!a.missing_files?.length) ||
+            Number(!!b.started) - Number(!!a.started) || a.app.localeCompare(b.app));
         for (const app of candidates) {
             const row = document.createElement('label'), checkbox = document.createElement('input'), caption = document.createElement('span');
             checkbox.type = 'checkbox';
             checkbox.addEventListener('change', () => {
                 if (preview !== current) return;
                 if (checkbox.checked) current.skips.add(app.label_href); else current.skips.delete(app.label_href);
-                filterSkipChoices();
+                updateSkipSelection();
             });
-            caption.textContent = [app.app, app.started ? 'Started' : 'Not started', app.has_checkpoints ? 'Saved checkpoints' : '',
+            const files = app.missing_files || [];
+            if (files.length) {
+                current.missing.push(app);
+                row.dataset.missing = 'true';
+            }
+            caption.textContent = [app.app, files.length ? 'Missing: ' + files.join(', ') : app.started ? 'Started' : 'Not started', app.has_checkpoints ? 'Saved checkpoints' : '',
                 app.capped_windows ? 'Capped results' : '', app.label_href].filter(Boolean).join(' · ');
             row.append(checkbox,caption); $('skipChoices').append(row);
-            current.choices.push({row,checkbox,search:(app.app + ' ' + app.label_href).toLowerCase()});
+            current.choices.push({row,checkbox,search:[app.app,app.label_href,...files].join(' ').toLowerCase()});
         }
         $('skipOptions').hidden = false;
-        filterSkipChoices();
+        $('skipOptions').open = current.missing.length > 0;
+        updateSkipSelection();
     }
     function reviewed() {
         return preview && preview.profile === $('profile').value && preview.folder === $('resumeFrom').value.trim() &&
             preview.inPlace === $('resumeInPlace').checked && (preview.inPlace || preview.output === $('resumeOutput').value.trim()) &&
-            (!preview.legacy || $('confirmLegacy').checked);
+            (!preview.legacy || $('confirmLegacy').checked) &&
+            preview.missing.every(app => preview.skips.has(app.label_href));
     }
     async function previewSavedSweep() {
         if ($('previewResume').disabled || !resuming()) return;
@@ -384,7 +408,7 @@ function makeSweepPicker($, onChange) {
                 ' of ' + data.directions_total.toLocaleString() + ' directions are candidates for reuse. Saved files are validated before reuse.';
             show('resumeWarnings', Array.isArray(data.warnings) ? data.warnings.filter(s=>typeof s === 'string').join(' ') : '');
             $('legacyConfirmation').hidden = !data.legacy_confirmation_required;
-            preview = {profile,folder,inPlace,output,locationFields,source:data.source_dir,token:data.resume_token,legacy:data.legacy_confirmation_required,choices:[],skips:new Set()};
+            preview = {profile,folder,inPlace,output,locationFields,source:data.source_dir,token:data.resume_token,legacy:data.legacy_confirmation_required,choices:[],missing:[],skips:new Set()};
             renderSkipChoices(data.skip_candidates ?? []);
             $('resumePreview').hidden = false; show('previewStatus','Preview ready.');
         } catch (err) {
@@ -560,7 +584,7 @@ function makeSweepPicker($, onChange) {
         show('resumeProgress', reply.reused_directions || reply.reused_windows ?
             'Reused from disk: ' + (reply.reused_directions || 0).toLocaleString() + ' directions · ' + (reply.reused_windows || 0).toLocaleString() + ' windows.' : '');
         show('skipProgress',reply.skipped_apps ? 'Apps selected to skip this run: ' + reply.skipped_apps.toLocaleString() +
-            '. Verified windows are kept. Skipped intervals are missing, not zero traffic.' +
+            '. Skipped intervals are missing, not zero traffic.' +
             (reply.skip_warnings?.length ? ' ' + reply.skip_warnings.join(' ') : '') : '');
         renderPCEActivity(reply, limit);
         renderActiveQueries(reply, limit);
@@ -646,7 +670,7 @@ function makeSweepPicker($, onChange) {
     $('clearSkips').addEventListener('click', () => {
         if (!preview) return;
         for (const {checkbox} of preview.choices) checkbox.checked = false;
-        preview.skips.clear(); $('skipSelectedOnly').checked = false; filterSkipChoices();
+        preview.skips.clear(); $('skipSelectedOnly').checked = false; updateSkipSelection();
     });
     $('confirmLegacy').addEventListener('change', updateControls);
     $('profile').addEventListener('change', () => {
@@ -669,7 +693,11 @@ function makeSweepPicker($, onChange) {
             if (preview.inPlace) prompts.push('Resume in the same folder?\n' + preview.source +
                 '\n\nCompleted reports stay in place. Partial app reports and the sweep summary may be replaced. Close other extractors using this folder and close its CSVs before continuing.');
             if (skipped.length) prompts.push('Skip remaining inbound and outbound queries for ' + skipped.length.toLocaleString() +
-                ' selected application(s) this run? Saved windows are kept. Skipped intervals will be marked missing.');
+                ' selected application(s) this run? Skipped intervals will be marked missing.');
+            if (preview.missing.length) prompts.push('Missing files for: ' +
+                preview.missing.slice(0, 5).map(app => app.app).join(', ') +
+                (preview.missing.length > 5 ? ' and ' + (preview.missing.length - 5).toLocaleString() + ' more' : '') +
+                '. Existing files stay in the original folder. Combined totals will exclude these apps’ unverified results and coverage will be partial.');
             if (prompts.length && !window.confirm(prompts.join('\n\n'))) return;
             const body = {profile_name:preview.profile,resume_from:preview.folder,resume_token:preview.token,
                 ...(skipped.length && {skip_app_hrefs:skipped}),

@@ -86,6 +86,7 @@
         .scope-chip button { font-weight: bold; padding-inline: .25rem; }
         #skipChoices { max-height: 13rem; overflow-y: auto; border: 1px solid var(--border); border-radius: .55rem; }
         #skipChoices label { display: flex; align-items: baseline; gap: .6rem; padding: .45rem .75rem; cursor: pointer; overflow-wrap: anywhere; }
+        #skipChoices label[data-missing] { border-inline-start: 3px solid var(--warn); }
         #skipChoices label:focus-within, #skipChoices label:hover { background: var(--panel-soft); }
         #activeQueries li { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem 1rem; margin-top: .4rem; }
         #activeQueries .action { padding: .3rem .65rem; }
@@ -190,11 +191,12 @@
                         <p id="resumeTarget" class="path text-sm"></p>
                         <p id="resumeCounts" class="mt-2 text-sm"></p>
                         <p id="resumeWarnings" class="notice path mt-2 text-sm" hidden></p>
+                        <p id="missingFilesNotice" class="notice path mt-2 text-sm" role="status" hidden></p>
                         <details id="skipOptions" class="mt-3 text-sm" hidden>
-                            <summary class="font-semibold">Skip applications this run (optional) · <span id="skipCount">0 selected</span></summary>
-                            <p class="muted mt-2">Skip remaining inbound and outbound queries for selected apps. Saved windows stay in the results; skipped intervals remain missing. These apps can still appear as peers of other apps. Resume later without selecting them to fill the gaps.</p>
-                            <label class="field mt-3">Find unfinished applications
-                                <input type="search" id="skipSearch" placeholder="Search by application name or label href" autocomplete="off">
+                            <summary class="font-semibold">Skip applications this run · <span id="skipCount">0 selected</span></summary>
+                            <p class="muted mt-2">Selected apps won’t run new inbound or outbound queries. Verified results are kept. Skipped apps may still appear as peers. Resume later without selecting them to fill the gaps.</p>
+                            <label class="field mt-3">Find applications
+                                <input type="search" id="skipSearch" placeholder="Search by application, label href or missing filename" autocomplete="off">
                             </label>
                             <div class="controls mt-2">
                                 <label><input id="skipSelectedOnly" type="checkbox"> Show selected only</label>
@@ -299,7 +301,7 @@
                 <p id="runScope" class="muted mt-2 text-sm"></p>
                 <p id="progressText" class="mt-3 text-sm"></p>
                 <p id="resumeProgress" class="muted text-sm" hidden></p>
-                <p id="skipProgress" class="notice mt-2 text-sm" hidden></p>
+                <p id="skipProgress" class="notice path mt-2 text-sm" hidden></p>
                 <progress id="appProgress" aria-label="Application directions processed"></progress>
                 <div id="pceActivity" class="mt-3 text-sm" hidden>
                     <h3 class="font-semibold" id="pceActivityTitle">PCE activity · this run only</h3>

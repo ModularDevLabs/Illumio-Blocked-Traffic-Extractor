@@ -97,10 +97,18 @@ Exclusions already saved on a profile are matched against that profile’s list.
 #### Skip a slow application (RC12)
 
 - **While running:** In **App Dependencies → Run progress**, click **Skip app** next to the active label and confirm. Only that application's remaining inbound and outbound queries are skipped. The other workers continue in the same folder. The slot moves on after saving existing results, which can take time for large files.
-- **After a stop:** Choose **Resume a previous sweep** and **Preview saved sweep** as described below. Expand **Skip applications this run (optional)**, search for one or more unfinished applications, check them, then resume. Started applications are listed first. If names repeat, compare the label hrefs. Use **Resume in the same folder** to avoid copying completed applications.
+- **After a stop:** Choose **Resume a previous sweep** and **Preview saved sweep** as described below. Expand **Skip applications this run**, search for one or more applications, check them, then resume. Apps with missing files appear first, followed by started apps. If names repeat, compare the label hrefs. Use **Resume in the same folder** to avoid copying completed applications.
 - **To come back later:** Resume from the latest run containing the partial reports, leaving those applications unchecked. Verified windows are reused and missing intervals are eligible for collection. Skip choices apply only to one run.
 
 For example, if one five-minute window was saved at the PCE cap and you skip during the next download, the saved rows stay **capped**. The unfinished download and remaining unqueried intervals are **missing**, not zero traffic. Look for the app's `_PARTIAL.csv` and directional coverage files. Skipping is not an exclusion: other apps' reports can still show this app as a peer. The extractor never automatically skips an app based on its cap count.
+
+#### Resume when an app file is missing (RC16)
+
+Close the previous extractor and its CSVs. Select the original profile and the exact folder containing `sweep-coverage.json`. For a sweep saved by RC9 or later, check **Resume in the same folder** before clicking **Preview saved sweep**.
+
+The preview names missing files, even for an app previously marked complete. Restore the original files and preview again, or check each affected app under **Skip applications this run**. No app is skipped automatically. If files disappear or are restored between preview and resume, preview again.
+
+When you skip an app with missing files, both directions are left out of `dependencies_PARTIAL.csv`. The app may still appear as a peer in another app's results. See `summary_omissions` in `sweep-coverage.json` for the affected labels and filenames. In the same folder, the app's surviving files and references are preserved so you can restore the originals and resume later. This exception does not bypass access errors or validation of the data being reused.
 
 #### If a running sweep loses its PCE connection (RC10)
 

@@ -67,6 +67,7 @@ type sweepArtifacts struct {
 	inPlace           bool
 	unlock            func()
 	previousSummary   string
+	omissions         map[string]sweepMissingApp // only this run's explicitly skipped, unverified apps
 	summaryInfo       map[string]os.FileInfo
 	resume            *sweepResumeBinding
 	checkpointWindows bool // live RC9 sweeps; offline conversion never produces checkpoints
@@ -281,17 +282,18 @@ func (a *sweepArtifacts) writeRunManifest(status, combined string, replace bool)
 		}
 	}
 	return a.writeJSON(sweepCoverageName, struct {
-		Version    int                    `json:"version"`
-		Start      time.Time              `json:"start"`
-		End        time.Time              `json:"end_exclusive"`
-		Status     string                 `json:"status"`
-		Canonical  string                 `json:"combined_csv,omitempty"`
-		Ownership  string                 `json:"ownership"`
-		Directions []sweepDirectionRecord `json:"directions"`
-		AppReports []sweepAppReportRecord `json:"app_reports,omitempty"`
-		Scope      *sweepRunScope         `json:"query_scope,omitempty"`
-		Resume     *sweepResumeBinding    `json:"resume,omitempty"`
-	}{version, a.start, a.end, status, combined, sweepOwnershipNote, a.records, reports, a.scope, a.resume}, replace)
+		Version    int                        `json:"version"`
+		Start      time.Time                  `json:"start"`
+		End        time.Time                  `json:"end_exclusive"`
+		Status     string                     `json:"status"`
+		Canonical  string                     `json:"combined_csv,omitempty"`
+		Ownership  string                     `json:"ownership"`
+		Directions []sweepDirectionRecord     `json:"directions"`
+		AppReports []sweepAppReportRecord     `json:"app_reports,omitempty"`
+		Scope      *sweepRunScope             `json:"query_scope,omitempty"`
+		Resume     *sweepResumeBinding        `json:"resume,omitempty"`
+		Omissions  map[string]sweepMissingApp `json:"summary_omissions,omitempty"`
+	}{version, a.start, a.end, status, combined, sweepOwnershipNote, a.records, reports, a.scope, a.resume, a.omissions}, replace)
 }
 
 // Called for an app immediately after its destination scan (the plan always
@@ -857,7 +859,7 @@ func (a *sweepArtifacts) writeSweepSummary(out io.Writer, status string) error {
 		return err
 	}
 	for _, rec := range a.records {
-		if rec.CSV == "" {
+		if _, omitted := a.omissions[rec.LabelHref]; omitted || rec.CSV == "" {
 			continue
 		}
 		err := func() error {

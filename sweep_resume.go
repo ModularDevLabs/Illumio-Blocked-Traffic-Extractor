@@ -154,7 +154,7 @@ type sweepResumeRequest struct {
 
 func sweepPreviewToken(src *sweepResumeInput, cfg Config, output string, inPlace bool) string {
 	mac := hmac.New(sha256.New, []byte(sweepExclusionCatalogKey(cfg)))
-	b, _ := json.Marshal([]any{src.root.Name(), src.ManifestHash, output, inPlace})
+	b, _ := json.Marshal([]any{src.root.Name(), src.ManifestHash, output, inPlace, src.missing})
 	mac.Write(b)
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -214,6 +214,10 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 			}()
 			req.Folder, req.resumeParent = dest.Name(), dest
 		}
+		if err := src.checkSavedFiles(r.Context()); err != nil {
+			writeJSONError(w, 400, "Could not check saved sweep files: "+err.Error())
+			return
+		}
 		token := sweepPreviewToken(src, cfg, req.Folder, req.inPlace)
 		if preview {
 			candidates, err := src.skippableApps(r.Context(), nil)
@@ -232,11 +236,15 @@ func (m *appSweepManager) resumeHandler(preview bool) http.HandlerFunc {
 			return
 		}
 		if !hmac.Equal([]byte(token), []byte(input.Token)) {
-			writeJSONError(w, 409, "the source, output location, manifest or saved connection changed; preview the stopped sweep again")
+			writeJSONError(w, 409, "the source, saved files, output location, manifest or saved connection changed; preview the stopped sweep again")
 			return
 		}
 		if src.Resume == nil && !input.ConfirmLegacy {
 			writeJSONError(w, 400, "confirm this is the same PCE and organization used for the older sweep")
+			return
+		}
+		if err := src.requireMissingAppSkips(input.SkipAppHrefs); err != nil {
+			writeJSONError(w, 400, err.Error())
 			return
 		}
 		if len(input.SkipAppHrefs) > 0 {

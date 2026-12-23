@@ -57,7 +57,7 @@ func (r *sweepResumeInput) continueInPlace() (*sweepArtifacts, error) {
 		return nil, err
 	}
 	a := &sweepArtifacts{
-		Dir: r.root.Name(), root: root, inPlace: true, resume: r.Resume, scope: r.Scope,
+		Dir: r.root.Name(), root: root, inPlace: true, resume: r.Resume, scope: r.Scope, omissions: r.missing,
 		apps: r.Apps, byName: r.shape.byName, start: r.Start, end: r.End, detail: r.Detail, keys: r.Keys,
 		records: slices.Clone(r.Directions), appReports: slices.Clone(r.reports),
 		pending: map[*sweepOutput]bool{}, checkpointWindows: true,

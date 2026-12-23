@@ -6,20 +6,85 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 )
+
+// Keep missing files separate from endpoint exclusions and saved coverage.
+// A skipped app can still appear as a peer in another app's verified data.
+type sweepMissingApp struct {
+	Application string   `json:"application"`
+	Files       []string `json:"missing_files"`
+}
+
+// Check only the filenames validated by openSweepResumeRoot, not the raw
+// directional files intentionally removed when owner reports were compacted.
+// This is metadata-only, even for very large saved sweeps. Never treat an
+// access error, unsafe file type or corrupt data as evidence a file is absent.
+func (r *sweepResumeInput) checkSavedFiles(ctx context.Context) error {
+	r.missing = nil
+	r.Candidates = 0
+	for i, app := range r.Apps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var missing []string
+		published := 0
+		names := []string{r.reports[i].CSV}
+		for _, rec := range r.Directions[2*i : 2*i+2] {
+			if rec.CSV != "" {
+				published++
+				names = append(names, rec.Coverage, rec.CSV, rec.Detail, rec.Recovery)
+			}
+		}
+		// DetailInAppReport is validated to be the same file as reports[i].CSV.
+		for _, name := range names {
+			if name == "" {
+				continue
+			}
+			info, err := r.root.Lstat(name)
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				missing = append(missing, name)
+			case err != nil:
+				return fmt.Errorf("checking %s: %w", name, err)
+			case !info.Mode().IsRegular():
+				return fmt.Errorf("%s is not a regular sweep file", name)
+			}
+		}
+		if len(missing) == 0 {
+			r.Candidates += published
+			continue
+		}
+		if r.missing == nil {
+			r.missing = make(map[string]sweepMissingApp)
+		}
+		r.missing[app.Href] = sweepMissingApp{Application: app.Value, Files: missing}
+	}
+	return nil
+}
+
+func (r *sweepResumeInput) requireMissingAppSkips(selected []string) error {
+	for href, app := range r.missing {
+		if !slices.Contains(selected, href) {
+			return fmt.Errorf("%s (%s) is missing %s. Restore the file(s) and preview again, or explicitly skip this application to continue without its unverified results", app.Application, href, strings.Join(app.Files, ", "))
+		}
+	}
+	return nil
+}
 
 // Hints for choosing which remaining work to defer. Only published
 // directional coverage contributes counts. Opening thousands of checkpoint
 // archives or reading gigabytes of traffic during preview would defeat the
 // purpose; seedDirection verifies those files before consuming anything.
 type sweepSkipCandidate struct {
-	App            string `json:"app"`
-	LabelHref      string `json:"label_href"`
-	Started        bool   `json:"started"`
-	HasCheckpoints bool   `json:"has_checkpoints"`
-	Complete       int    `json:"complete_windows"`
-	Capped         int    `json:"capped_windows"`
+	App            string   `json:"app"`
+	LabelHref      string   `json:"label_href"`
+	Started        bool     `json:"started"`
+	HasCheckpoints bool     `json:"has_checkpoints"`
+	Complete       int      `json:"complete_windows"`
+	Capped         int      `json:"capped_windows"`
+	MissingFiles   []string `json:"missing_files,omitempty"`
 }
 
 // A nil selection requests the preview list. On submission validate exact
@@ -38,6 +103,12 @@ func (r *sweepResumeInput) skippableApps(ctx context.Context, selected []string)
 			return nil, err
 		}
 		if selected != nil && !wanted[app.Href] {
+			continue
+		}
+		if missing, ok := r.missing[app.Href]; ok {
+			// Even a formerly complete app can lose a file. Do not credit
+			// unverifiable rows or require the missing coverage file to skip.
+			out = append(out, sweepSkipCandidate{App: app.Value, LabelHref: app.Href, Started: true, MissingFiles: missing.Files})
 			continue
 		}
 		pair := r.Directions[2*i : 2*i+2]

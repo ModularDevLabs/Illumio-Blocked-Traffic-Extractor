@@ -384,6 +384,65 @@ test('resume skips use selected label IDs, preserve filtered choices and never c
   assert.match(get('skipProgress').textContent,/this run: 1.*missing/);
 });
 
+for (const inPlace of [true,false]) test('missing saved files require explicit skips before resume (in_place='+inPlace+')',async()=>{
+  const {document,get,window}=fakeDOM(), starts=[], prompts=[];
+  let accept=false;
+  window.confirm=message=>{prompts.push(message);return accept;};
+  const seed={resume_token:'reviewed',legacy_confirmation_required:false,start_date:'2026-01-10',end_date:'2026-02-08',
+    apps_total:923,directions_total:1846,reusable_directions:1842,in_place:inPlace,source_dir:'/saved',skip_candidates:[
+      {app:'Accounts',label_href:'/labels/1',started:true},
+      {app:'Reports',label_href:'/labels/2',started:true,missing_files:['023-Reports.csv','023-Reports.coverage.json']},
+      {app:'Reports',label_href:'/labels/3',started:true,missing_files:['024-Reports.csv']},
+    ]};
+  const fetch=async(url,opts={})=>{
+    const route=new URL(url,'http://localhost').pathname;
+    let data;
+    if(route==='/api/profiles/get') data={A:{pce_url:'https://one.test',org_id:'3'}};
+    else if(route==='/api/app-sweep/status') data={running:false,status:'idle'};
+    else if(route==='/api/discovery/cached') return {ok:true,status:204};
+    else if(route==='/api/app-sweep/resume/preview') data=seed;
+    else if(route==='/api/app-sweep/resume') {
+      starts.push(JSON.parse(opts.body));
+      data={running:false,status:'partial',run_id:'new',skipped_apps:2,skip_warnings:['Missing: 023-Reports.csv','Missing: 024-Reports.csv']};
+    } else assert.fail(route);
+    return {ok:true,status:200,json:async()=>data};
+  };
+  get('concurrency').value='3';
+  vm.runInNewContext(code,{document,window,fetch,location:{origin:'http://localhost'},URL,URLSearchParams,AbortController,Option,
+    Event:class{constructor(type){this.type=type;}},localStorage:{setItem(){}},sessionStorage:{getItem(){return '';}},setTimeout:()=>1,clearTimeout(){}});
+  await settle();
+  const fire=(id,type)=>get(id).dispatchEvent({type,preventDefault(){}});
+  const check=index=>{const box=get('skipChoices').children[index].children[0];box.checked=!box.checked;box.dispatchEvent({type:'change'});};
+  get('sweepMode').value='resume';fire('sweepMode','change');
+  get('resumeFrom').value='/saved';fire('resumeFrom','input');
+  get('resumeInPlace').checked=inPlace;fire('resumeInPlace','change');
+  await fire('previewResume','click');
+  const rows=get('skipChoices').children;
+  assert.equal(get('skipOptions').open,true);
+  assert.match(get('missingFilesNotice').textContent,/2 applications.*Restore.*preview again.*2 left to select/);
+  assert.match(rows[0].children[1].textContent,/Reports.*Missing: 023-Reports.csv, 023-Reports.coverage.json.*labels\/2/);
+  assert.equal(rows.some(row=>row.children[0].checked),false);
+  check(2);check(0); // one affected and one ordinary app
+  assert.equal(get('startBtn').disabled,true);
+  get('skipSearch').value='023-reports.csv';fire('skipSearch','input');
+  assert.equal(rows[0].hidden,false);assert.equal(rows[1].hidden,true);
+  fire('runForm','submit');assert.equal(prompts.length,0);
+  get('skipSearch').value='';fire('skipSearch','input');check(1);
+  assert.equal(get('startBtn').disabled,false);
+  fire('clearSkips','click');assert.equal(get('startBtn').disabled,true);
+  check(0);check(1);assert.equal(get('startBtn').disabled,false);
+  fire('runForm','submit');assert.equal(starts.length,0);
+  assert.match(prompts[0],/Missing files for: Reports.*Combined totals.*partial/);
+  await fire('previewResume','click');
+  assert.equal(get('startBtn').disabled,true); // new preview clears selections
+  check(0);check(1);accept=true;fire('runForm','submit');await settle();
+  assert.equal(starts.length,1);
+  assert.deepEqual(starts[0].skip_app_hrefs,['/labels/2','/labels/3']);
+  assert.equal(!!starts[0].in_place,inPlace);
+  assert.match(get('skipProgress').textContent,/023-Reports.csv.*024-Reports.csv/);
+  assert.equal(get('missingFilesNotice').hidden,true);
+});
+
 test('live skip confirms the exact application, keeps other slots available and rejects stale controls',async()=>{
   const {document,get,window}=fakeDOM(), submissions=[];
   const active_queries=[{app:'Billing',label_href:'/labels/2',direction:'source'},{app:'Billing',label_href:'/labels/3',direction:'destination'}];
